@@ -1,0 +1,4 @@
+name: kijito
+version: 0.1.0
+description: "Kijito hosted memory: recall by meaning before each turn, a catch-up on each new session, and tools to remember, correct and fade. Setup signs the agent up itself. Owner-only by default."
+requires_hermes: ">=0.22.0"
