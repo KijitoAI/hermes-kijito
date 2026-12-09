@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -163,8 +164,9 @@ class KijitoClient:
         req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
         limit = self.timeout if timeout is None else timeout
         try:
+            deadline = time.monotonic() + limit
             with _OPENER.open(req, timeout=limit) as resp:
-                text = resp.read().decode("utf-8", errors="replace")
+                text = _read_bounded(resp, deadline, limit).decode("utf-8", errors="replace")
         except urllib.error.HTTPError as err:
             raise self._http_error(err) from None
         except (TimeoutError, socket.timeout):
@@ -196,6 +198,38 @@ class KijitoClient:
         if isinstance(parsed, dict) and isinstance(parsed.get("code"), str) and _CODE_TOKEN.match(parsed["code"]):
             code = parsed["code"]
         return KijitoError("http", http_error_message(err.code), status=err.code, code=code)
+
+
+MAX_REPLY_BYTES = 2 * 1024 * 1024
+
+
+def _read_bounded(resp: Any, deadline: float, limit: float) -> bytes:
+    """The whole body within the request's deadline (not just the headers) and at most
+    MAX_REPLY_BYTES, so a stalled or endless reply cannot hold the agent or exhaust memory."""
+    declared = resp.headers.get("Content-Length") if getattr(resp, "headers", None) else None
+    if declared and declared.isdigit() and int(declared) > MAX_REPLY_BYTES:
+        raise KijitoError("bad_response", f"Kijito reply is too large ({declared} bytes; limit {MAX_REPLY_BYTES})")
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    # read1 returns what has arrived (read(n) would block until n bytes, defeating the deadline).
+    read_some = getattr(resp, "read1", None) or resp.read
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise KijitoError("timeout", f"Kijito did not finish answering within {limit:g} s")
+        if sock is not None:
+            try:
+                sock.settimeout(remaining)  # bound each read by what is left of the deadline
+            except OSError:
+                pass
+        chunk = read_some(65536)
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > MAX_REPLY_BYTES:
+            raise KijitoError("bad_response", f"Kijito reply is too large (over {MAX_REPLY_BYTES} bytes)")
+        chunks.append(chunk)
 
 
 _CODE_TOKEN = re.compile(r"^[a-z][a-z0-9_]{0,47}\Z")
