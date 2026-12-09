@@ -60,13 +60,20 @@ def load_config(hermes_home: Optional[str | Path]) -> KijitoConfig:
     return parse_config(read_raw(hermes_home) if hermes_home else {})
 
 
+def _base_url(raw: Any) -> str:
+    """The default when unset; "" (every request refuses) when set but not https/loopback-http."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return DEFAULT_BASE_URL
+    return normalize_base_url(raw) or ""
+
+
 def parse_config(raw: Any) -> KijitoConfig:
     c = raw if isinstance(raw, dict) else {}
     d = KijitoConfig()
     persona = c.get("persona")
     return KijitoConfig(
         persona=sanitize_persona(persona) if isinstance(persona, str) and persona.strip() else None,
-        base_url=normalize_base_url(c.get("base_url")) or DEFAULT_BASE_URL,
+        base_url=_base_url(c.get("base_url")),
         auto_recall=_bool(c.get("auto_recall"), d.auto_recall),
         top_k=_int(c.get("top_k"), d.top_k, 1, 20),
         max_inject_chars=_int(c.get("max_inject_chars"), d.max_inject_chars, 200, 8000),

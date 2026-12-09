@@ -20,6 +20,7 @@ from ._redact import Redactor
 
 VERSION = "0.1.0"
 DEFAULT_BASE_URL = "https://api.kijito.ai"
+BASE_URL_RULE = "The Kijito URL must use https:// (plain http:// is allowed only for localhost)."
 USER_AGENT = f"Mozilla/5.0 (compatible; hermes-kijito/{VERSION})"
 _ID_RE = re.compile(r"^[0-9]{1,19}$")
 
@@ -63,7 +64,8 @@ def normalize_base_url(url: Any) -> Optional[str]:
 class KijitoClient:
     def __init__(self, *, base_url: str = DEFAULT_BASE_URL, api_key: Optional[str] = None,
                  timeout: float = 10.0, redactor: Optional[Redactor] = None):
-        self.base_url = normalize_base_url(base_url) or DEFAULT_BASE_URL
+        # An invalid URL is kept as "" and every request refuses: never fall back to another server.
+        self.base_url = normalize_base_url(base_url) or ""
         self._api_key = api_key or None
         self.timeout = timeout
         self._redact = redactor or Redactor()
@@ -147,6 +149,8 @@ class KijitoClient:
 
     def _request(self, method: str, path: str, body: Any, *, auth: bool = True, timeout: Optional[float] = None,
                  accept: str = "application/json", raw_text: bool = False) -> Any:
+        if not self.base_url:
+            raise KijitoError("invalid_input", BASE_URL_RULE)
         if auth and not self._api_key:
             raise KijitoError("no_key", "No Kijito API key is configured. Run `hermes memory setup kijito`.")
         headers = {"User-Agent": USER_AGENT, "Accept": accept}
@@ -180,27 +184,48 @@ class KijitoClient:
             raise KijitoError("bad_response", "Kijito reply was not JSON") from None
 
     def _http_error(self, err: urllib.error.HTTPError) -> KijitoError:
+        """Only the status is used. The body's error/message/code are remote text and are discarded:
+        an error path is no place to relay remote text to the model. A code is kept for program
+        logic only when it is a plain token, and is never shown."""
+        code = None
         try:
-            text = err.read().decode("utf-8", errors="replace")
-        except Exception:
-            text = ""
-        message, code = "", None
-        try:
+            text = err.read(65536).decode("utf-8", errors="replace")
             parsed = json.loads(text) if text else None
-        except ValueError:
+        except Exception:
             parsed = None
-        if isinstance(parsed, dict):
-            code = parsed.get("code") if isinstance(parsed.get("code"), str) else None
-            for key in ("error", "message", "detail"):
-                if isinstance(parsed.get(key), str):
-                    message = parsed[key]
-                    break
-        if not message:
-            message = (text[:200] or str(err.reason or "")).strip()
-        if 300 <= err.code < 400:
-            message = "Kijito answered with a redirect, which this client does not follow"
-        status_text = f"{err.code}{f' {code}' if code else ''}"
-        return KijitoError("http", self._redact(f"Kijito answered {status_text}: {message}"), status=err.code, code=code)
+        if isinstance(parsed, dict) and isinstance(parsed.get("code"), str) and _CODE_TOKEN.match(parsed["code"]):
+            code = parsed["code"]
+        return KijitoError("http", http_error_message(err.code), status=err.code, code=code)
+
+
+_CODE_TOKEN = re.compile(r"^[a-z][a-z0-9_]{0,47}\Z")
+
+
+def http_error_message(status: int) -> str:
+    """A fixed, locally written message for an HTTP failure."""
+    if 300 <= status < 400:
+        what = "a redirect, which this client does not follow"
+    elif status in (400, 422):
+        what = "the request was not accepted"
+    elif status == 401:
+        what = "the API key was refused"
+    elif status == 403:
+        what = "this key is not allowed to do that"
+    elif status == 404:
+        what = "not found"
+    elif status == 409:
+        what = "it conflicts with the current state"
+    elif status == 410:
+        what = "it no longer exists"
+    elif status == 413:
+        what = "the request is too large"
+    elif status == 429:
+        what = "too many requests; try again later"
+    elif status >= 500:
+        what = "Kijito is unavailable right now; try again shortly"
+    else:
+        what = "the request failed"
+    return f"Kijito answered {status}: {what}"
 
 
 def _require_id(memory_id: str) -> None:
@@ -232,14 +257,16 @@ def parse_mcp_tool_text(raw: str) -> str:
         if not isinstance(msg, dict):
             continue
         if isinstance(msg.get("error"), dict):
-            raise KijitoError("bad_response", f"Kijito MCP error: {msg['error'].get('message', 'unknown')}")
+            code = msg["error"].get("code")
+            suffix = f" {code}" if isinstance(code, int) and not isinstance(code, bool) else ""
+            raise KijitoError("bad_response", f"Kijito MCP error{suffix}")
         result = msg.get("result")
         content = result.get("content") if isinstance(result, dict) else None
         if isinstance(content, list):
             text = "\n".join(c.get("text", "") for c in content
                              if isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str))
             if result.get("isError"):
-                raise KijitoError("http", f"Kijito catch-up failed: {text[:300]}")
+                raise KijitoError("http", "Kijito could not run the catch-up")
             return text
     raise KijitoError("bad_response", "Kijito MCP reply had no tool result")
 

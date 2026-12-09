@@ -37,7 +37,7 @@ def test_key_never_logged_or_returned_even_when_the_server_echoes_it(make_provid
     blob = "\n".join(outputs) + "\n" + every_log.text
     assert TEST_KEY not in blob
     assert "TESTKEY" not in blob
-    assert "[redacted]" in blob  # the echo was there, and it was masked
+    assert "bad token" not in blob  # the server's error text is never relayed at all
 
 
 def test_client_errors_never_carry_the_key(plugin, fake):
@@ -93,9 +93,24 @@ def test_base_url_rules(plugin, url, ok):
     assert (mod(plugin, "_client").normalize_base_url(url) is not None) is ok
 
 
-def test_plain_http_base_url_falls_back_to_default(plugin):
+def test_plain_http_base_url_fails_closed(plugin, fake):
+    """A configured URL that is not https (or loopback http) never falls back to another server:
+    every request refuses before anything, the key included, is sent."""
     cfg = mod(plugin, "_config").parse_config({"base_url": "http://evil.example.com"})
-    assert cfg.base_url == "https://api.kijito.ai"
+    assert cfg.base_url == ""
+    c = mod(plugin, "_client")
+    client = c.KijitoClient(base_url=cfg.base_url, api_key=TEST_KEY)
+    with pytest.raises(c.KijitoError) as info:
+        client.recall(query="x", persona="p")
+    assert info.value.kind == "invalid_input" and "https://" in str(info.value)
+    with pytest.raises(c.KijitoError):
+        client.signup("a", "r")
+    assert fake.requests == []
+
+
+def test_unset_base_url_uses_the_default(plugin):
+    assert mod(plugin, "_config").parse_config({}).base_url == "https://api.kijito.ai"
+    assert mod(plugin, "_config").parse_config({"base_url": "  "}).base_url == "https://api.kijito.ai"
 
 
 def test_status_never_shows_the_key(plugin, home, fake, monkeypatch):
