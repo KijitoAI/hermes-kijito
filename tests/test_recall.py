@@ -194,3 +194,18 @@ def test_unavailable_reason_leads_with_the_next_step(plugin):
     reason = plugin.KijitoMemoryProvider().unavailable_reason()
     assert reason.startswith("Kijito memory is off: run `hermes memory setup kijito` to turn it on.")
     assert "kjt_" not in reason and "KIJITO_API_KEY=" not in reason
+
+
+def test_first_turn_catch_up_names_the_current_state_note_at_the_default_budget(make_provider, fake):
+    """HIGH-1: with Kijito's real reply order (the ~2.7k guide first), the note's id and text still reach the model."""
+    from helpers import startup_text
+    note = "Now: migrating the billing tests. Next: review the PR."
+    fake.on("POST", "/api/recall", Reply(200, {"result": recall_items("deploy fact")}))
+    fake.on("POST", "/mcp", mcp_text_reply(startup_text("testbot", pointer=(4242, note))))
+    p = make_provider(CLI)
+    out = turn(p, 1, "where were we")
+    catch_up = out[: out.index("</kijito-catch-up>") + len("</kijito-catch-up>")]
+    assert len(catch_up) <= 1200
+    assert catch_up.split("\n")[2] == "Current-state note: [4242]"
+    assert f"> {note}" in catch_up
+    assert "<kijito-memories>" in out

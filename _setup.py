@@ -4,7 +4,9 @@ memory works with one remember + recall round trip on the account.
 
 The key is written once, to the profile's ``.env`` as ``KIJITO_API_KEY`` through Hermes's own
 ``.env`` writer (0600 from creation), and is never printed or logged. A fresh sign-up prints the
-claim URL and one sentence, then the saved memory's id and what to do next.
+claim URL and one sentence, that Kijito is the memory provider, then the saved memory's id and what to
+do next. If the save or the recall fails, setup says what failed and claims nothing: a fresh sign-up
+exits 1; an existing key, which works, prints a warning and exits 0.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from ._client import DEFAULT_BASE_URL, KijitoClient, KijitoError, first_memory_id, normalize_base_url
-from ._config import KEY_ENV_VAR, PROVIDER_NAME, default_persona, load_config, sanitize_persona, save_values
+from ._config import KEY_ENV_VAR, PROVIDER_NAME, SETUP_RECORD_TAG, default_persona, load_config, sanitize_persona, save_values
 from ._redact import Redactor
 from ._status import profile_name
 
@@ -23,9 +25,15 @@ SIGNUP_REF = "hermes"
 CLAIM_SENTENCE = ("Open this link to claim the Kijito account: the account is kept, claimed or not, and claiming "
                   "adds a password, recovery codes and the web dashboard.")
 NEXT_STEP = "Next: start a new Hermes session (/new) and ask your agent what it remembers."
-# The first memory setup saves and recalls. Stable text, saved idempotently: running setup again reuses it.
-FIRST_MEMORY = ("Kijito memory was set up for this Hermes agent: setup saved this memory and recalled it to check "
-                "that memory works.")
+PROVIDER_LINE = "Kijito is the memory provider for this profile."
+
+
+def first_memory(persona: str) -> str:
+    """The first memory setup saves and recalls. Stable text per persona, saved idempotently: running setup
+    again reuses it. It names the persona because recall is account-wide, so agents sharing an account
+    each find their own copy."""
+    return (f'Kijito memory was set up for this Hermes agent (persona "{persona}"): setup saved this memory and '
+            "recalled it to check that memory works.")
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 
@@ -47,7 +55,8 @@ class SetupDeps:
 class SetupResult:
     exit_code: int
     # signed_up | verified | key_rejected | unreachable | signup_refused | config_write_failed | invalid_input
-    # | roundtrip_failed (the key works, but saving + recalling the first memory did not)
+    # | roundtrip_failed (a new sign-up whose first-memory save + recall failed; an existing key whose round
+    # trip fails is still "verified", with a warning, because the key works and the config change is made)
     status: str
 
 
@@ -61,13 +70,18 @@ def run_setup(deps: SetupDeps, *, name: Optional[str] = None, email: Optional[st
         return SetupResult(1, status)
 
     def payoff(client: KijitoClient, persona: str, status: str) -> SetupResult:
-        ok, message = _round_trip(client, persona)
-        if not ok:
-            return fail("roundtrip_failed", f"{message} Memory is not confirmed yet. Run `hermes memory setup kijito` "
-                                            "again to retry, or `hermes kijito status` to check the connection.")
-        deps.out(message)
-        deps.out(NEXT_STEP)
-        return SetupResult(0, status)
+        ok, message, error = _round_trip(client, persona)
+        if ok:
+            deps.out(message)
+            deps.out(NEXT_STEP)
+            return SetupResult(0, status)
+        if status == "verified":
+            # A key that was already saved works and the provider is selected: a failed check is a warning, and
+            # setup exits 0 so a provisioning step that runs it goes on.
+            deps.err(redactor(f"Warning: {message} Kijito is connected, but memory is not confirmed yet. "
+                              f"{round_trip_advice(error)}"))
+            return SetupResult(0, status)
+        return fail("roundtrip_failed", f"{message} Memory is not confirmed yet. {round_trip_advice(error)}")
 
     cfg = load_config(deps.hermes_home)
     if base_url is not None and not normalize_base_url(base_url):
@@ -131,33 +145,53 @@ def run_setup(deps: SetupDeps, *, name: Optional[str] = None, email: Optional[st
         return fail("config_write_failed",
                     f"Signed up and saved the key, but the Hermes config could not be updated: {exc}")
 
-    # Person-facing output: the claim URL and one sentence first, then the proof that memory works.
+    # Person-facing output: the claim URL and one sentence first, then the provider, then the proof that memory works.
     deps.out(claim_url)
     deps.out(CLAIM_SENTENCE)
+    deps.out(PROVIDER_LINE)
     return payoff(make_client(base_url=url, api_key=api_key, timeout=20.0, redactor=redactor), persona, "signed_up")
 
 
-def _round_trip(client: KijitoClient, persona: str) -> tuple[bool, str]:
-    """One remember + one recall on the account: (True, the line to print) only when the recall
-    returns the saved memory; otherwise (False, what failed)."""
+def _round_trip(client: KijitoClient, persona: str) -> tuple[bool, str, Optional[KijitoError]]:
+    """One remember + one recall on the account: (True, the line to print, None) only when the recall
+    returns the saved memory; otherwise (False, what failed, the error if there was one)."""
+    text = first_memory(persona)
     try:
-        reply = client.remember(content=FIRST_MEMORY, persona=persona, idempotent=True, timeout=20.0)
+        # Tagged as Kijito's setup records are, so Kijito never counts it as the person's own first memory.
+        reply = client.remember(content=text, persona=persona, idempotent=True, tags=[SETUP_RECORD_TAG], timeout=20.0)
     except KijitoError as exc:
-        return False, f"Could not save a first memory: {exc}"
+        return False, f"Could not save a first memory: {exc}", exc
     memory_id = first_memory_id(reply)
     if not memory_id:
-        return False, "Kijito saved a first memory but its reply named no memory id."
+        return False, "Kijito's reply to the first save named no memory id.", None
     # An exact repeat (setup run again) is not saved twice; Kijito returns the memory already saved.
     existing = reply.lstrip().startswith("Deduplicated")
     try:
-        items = client.recall(query=FIRST_MEMORY, persona=persona, limit=10, timeout=20.0)
+        items = client.recall(query=text, persona=persona, limit=10, timeout=20.0)
     except KijitoError as exc:
-        return False, f"Saved memory #{memory_id}, but recalling it failed: {exc}"
+        return False, f"Saved memory #{memory_id}, but recalling it failed: {exc}", exc
     if not any(str(item.get("id")) == memory_id for item in items):
-        return False, f"Saved memory #{memory_id}, but recalling it did not find it."
+        return False, f"Saved memory #{memory_id}, but recalling it did not find it.", None
     if existing:
-        return True, f"Memory #{memory_id} is saved (from an earlier run). Your next session will recall it."
-    return True, f"Saved memory #{memory_id}. Your next session will recall it."
+        return True, f"Memory #{memory_id} is saved (from an earlier run). Your next session will recall it.", None
+    return True, f"Saved memory #{memory_id}. Your next session will recall it.", None
+
+
+def round_trip_advice(error: Optional[KijitoError]) -> str:
+    """What to do about a failed round trip. Only a server error or a timeout is worth simply retrying."""
+    status = error.status if error is not None else None
+    kind = error.kind if error is not None else None
+    if status == 401:
+        return (f"Kijito refused the API key: create a new key at https://kijito.ai/account and save it as "
+                f"{KEY_ENV_VAR} in this profile's .env.")
+    if status == 403:
+        return ("The API key is not allowed to save or recall memories (it needs the memory.read and memory.write "
+                "scopes), or the account is suspended: check both at https://kijito.ai/account.")
+    if status == 402:
+        return "The account's plan does not allow this right now: see https://kijito.ai/account."
+    if (status is not None and status >= 500) or kind == "timeout":
+        return "Run `hermes memory setup kijito` again in a minute to retry."
+    return "`hermes kijito status` checks the connection."
 
 
 def _signup_refusal(exc: KijitoError) -> str:

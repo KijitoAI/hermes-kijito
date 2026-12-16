@@ -32,3 +32,49 @@ DISCORD_CHANNEL = {"platform": "discord", "chat_type": "channel", "user_id": "42
 NO_CONTEXT = {"platform": ""}
 API_SERVER = {"platform": "api_server"}
 CRON = {"platform": "cron", "agent_context": "cron"}
+
+
+# ---- a kijito_startup reply in Kijito's real order and size -----------------------------------------
+# The unclaimed-account notice, the 2,717-character usage guide, the identity section, then the persona's
+# current-state section (or, without one, a line in "Your Session" saying none is designated), then recall.
+# Texts are copied from the Kijito engine into tests/fixtures/kijito-startup.json.
+
+STARTUP_TEXTS = json.loads((Path(__file__).resolve().parent / "fixtures" / "kijito-startup.json").read_text(encoding="utf-8"))
+_fence_nonce = [0]
+
+
+def fence(body: str, *, source: str, item_id=None, trust: str = "memory-content", inline: bool = False) -> str:
+    """The engine's fence() around author-written text."""
+    _fence_nonce[0] += 1
+    n = f"n{_fence_nonce[0]:08x}"
+    open_marker = f"⟦UNTRUSTED{f' id={item_id}' if item_id is not None else ''} src={source} trust={trust} n={n}⟧"
+    close_marker = f"⟦/UNTRUSTED n={n}⟧"
+    if inline:
+        return f"{open_marker} {' '.join(body.split())} {close_marker}"
+    return f"{open_marker}\n{body}\n{close_marker}"
+
+
+def startup_text(persona: str = "testbot", *, pointer=None, recall=(), withheld: bool = False) -> str:
+    """``pointer`` is ``(id, content)`` for a designated current-state note; ``recall`` is ``[(id, content)]``."""
+    sections = [STARTUP_TEXTS["accountNotice"], STARTUP_TEXTS["essentialGuide"],
+                "\n".join(["## Your Identity\n",
+                           "Persona: " + fence(persona, source="persona-label", trust="persona-label", inline=True),
+                           "Project: (global)"])]
+    if withheld:
+        sections.append(f"## Your Session\nPersona: {persona}\nProject: (global)\nCapabilities: you HAVE [remember, update]")
+        sections.append("## Memory content withheld\nThis session does not hold the 'recall' capability (the memory.read "
+                        "scope), so this briefing leaves out everything read from your memories and mailboxes.")
+        return "\n\n".join(sections)
+    if pointer is not None:
+        note_id, content = pointer
+        sections.append("\n".join([f"## Your current state (pointer [{note_id}])\n", STARTUP_TEXTS["fencePreamble"] + "\n",
+                                   STARTUP_TEXTS["pointerDesignated"] + "\n",
+                                   f"[{note_id}] imp=0.50 (2026-12-15T10:00:00+00:00)",
+                                   fence(content, source=f"persona:{persona}", item_id=note_id)]))
+    nudge = "" if pointer is not None else "\n" + STARTUP_TEXTS["noPointerNudge"].replace("{persona}", persona)
+    sections.append(f"## Your Session\nPersona: {persona}\nProject: (global)\nForgetting: halflife=30d, permanent "
+                    f"threshold=0.85\nCapabilities: full (recall, remember, update, correct, fade, dream, hive){nudge}")
+    if recall:
+        sections.append("## Recall\n\n" + "\n".join(
+            f"[{rid}] 0.812 {persona}: " + fence(content, source=f"persona:{persona}", item_id=rid) for rid, content in recall))
+    return "\n\n".join(sections)

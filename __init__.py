@@ -32,10 +32,10 @@ except ImportError:  # older Hermes: plain threads
         return threading.Thread(target=target, args=args, kwargs=kwargs, name=name, daemon=daemon)
 
 from ._client import KijitoClient, KijitoError, first_memory_id
-from ._config import (FALLBACK_PERSONA, KEY_ENV_VAR, PROVIDER_NAME, KijitoConfig, default_persona, load_config,
-                      parse_config, read_raw, save_values)
+from ._config import (FALLBACK_PERSONA, KEY_ENV_VAR, PROVIDER_NAME, SETUP_RECORD_TAG, KijitoConfig, default_persona,
+                      load_config, parse_config, read_raw, save_values)
 from ._format import (build_recall_block, build_startup_block, format_recall_for_tool, is_valid_id, one_line,
-                      strip_own_blocks, untrusted_tool_text, valid_items)
+                      read_current_state, strip_own_blocks, untrusted_tool_text, valid_items)
 from ._policy import READ, WRITE, CallerContext, Decision, decide, mismatch, stale
 from ._redact import Redactor
 from ._status import status_summary
@@ -60,8 +60,7 @@ TOOL_ACCESS: Dict[str, str] = {
 
 # The system-prompt line that asks the agent to keep its current-state note current (owner turns only).
 STATE_NOTE_LINE = ("Kijito memory: keep one current-state note with the work in progress and the next step. "
-                   "When either changes, save it with kijito_update (pass the note's id if the catch-up shows one); "
-                   "the next session's catch-up shows it first.")
+                   "When either changes, save it with kijito_update; the next session's catch-up shows it first.")
 
 _ID_SCHEMA = {
     "type": "string",
@@ -139,17 +138,19 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "name": "kijito_update",
         "description": (
-            "Updates this agent's current-state note in Kijito: one memory that says what the agent is doing now and "
-            "what comes next, which the catch-up shows first at the start of each session. With an id, the note's text "
-            "is replaced in place; without one, a new note is saved. Either way that note becomes the current-state "
-            "note. Returns its id."),
+            "Updates this agent's current-state note in Kijito: the one memory that says what the agent is doing now "
+            "and what comes next, which the catch-up shows first at the start of each session. It edits only that "
+            "note: its text is replaced in place, or, while the agent has no current-state note, a new one is saved "
+            "and becomes it. Any other memory's id is refused; kijito_correct changes other memories. Returns the "
+            "note's id."),
         "parameters": {
             "type": "object", "additionalProperties": False, "required": ["content"],
             "properties": {
                 "content": {"type": "string", "minLength": 1, "maxLength": 65536,
                             "description": "The whole note: what is being done now and what comes next."},
                 "id": {**_ID_SCHEMA,
-                       "description": "The current-state note's id, as the catch-up shows it. Leave out to start a new note."},
+                       "description": "Optional: the current-state note's id, as the catch-up shows it. Any other id "
+                                      "is refused."},
             },
         },
     },
@@ -161,11 +162,30 @@ class _ParamError(Exception):
 
 
 class _Denied(Exception):
-    """The policy refused a call part-way (after its first write): no further write is made."""
+    """The policy refused a call part-way, before any write: nothing was changed."""
 
     def __init__(self, decision: Decision):
         super().__init__(decision.message)
         self.decision = decision
+
+
+class _DeniedAfterWrite(_Denied):
+    """The policy refused a call after its first write: no further write is made, and the reply says
+    what was already saved instead of "was not run"."""
+
+    def __init__(self, decision: Decision, note: Dict[str, Any]):
+        super().__init__(decision)
+        self.note = note
+
+
+# A tool payload key (removed before the result is returned) naming the note a call already wrote.
+_WRITTEN = "_written"
+
+
+def _refused_update(reason: str, sentence: str, **extra: Any) -> Dict[str, Any]:
+    """kijito_update refused before any write: one sentence the agent can act on."""
+    logger.info("kijito: kijito_update refused (%s)", reason)
+    return {"ok": False, "refused": True, "reason": reason, "error": f"kijito_update was not run: {sentence}", **extra}
 
 
 class _Job:
@@ -447,6 +467,8 @@ class KijitoMemoryProvider(MemoryProvider):
                                      recheck=lambda: self._authorize(access, kwargs, generation=generation))
         except _ParamError as exc:
             return _json({"ok": False, "error": str(exc)})
+        except _DeniedAfterWrite as exc:
+            return self._denied_after_write(tool_name, exc.decision, exc.note)
         except _Denied as exc:
             return self._denied(tool_name, exc.decision)
         except KijitoError as exc:
@@ -454,9 +476,12 @@ class KijitoMemoryProvider(MemoryProvider):
             logger.info("kijito: %s failed: %s", tool_name, message)
             return _json({"ok": False, "error": f"{tool_name} did not complete. {message}", "kind": exc.kind,
                           **({"status": exc.status} if exc.status else {})})
+        written = payload.pop(_WRITTEN, None)
         # The audience can change while the request is in flight; re-check before returning data.
         decision = self._authorize(access, kwargs, generation=generation)
         if not decision.allowed:
+            if written is not None:
+                return self._denied_after_write(tool_name, decision, written)
             return self._denied(tool_name, decision)
         return _json({"ok": True, **payload})
 
@@ -495,37 +520,78 @@ class KijitoMemoryProvider(MemoryProvider):
         raise _ParamError(f"Unknown tool: {name}")  # pragma: no cover - guarded by TOOL_ACCESS
 
     def _update_state_note(self, p: Dict[str, Any], recheck: Optional[Callable[[], Decision]]) -> Dict[str, Any]:
-        """kijito_update: edit the current-state note in place (or save a new one), then designate it so
-        the catch-up shows it first. Two writes; the policy is checked again between them."""
+        """kijito_update: edit the persona's current-state note and nothing else.
+
+        Which memory that is comes from Kijito, read now (the catch-up's ``pointer [N]`` header), never
+        from the model's argument. With a note: PATCH it in place (the designation already names it).
+        With none: save a new note, tagged as Kijito's setup text tags it, and designate that new note.
+        Any id other than the note's is refused before any write; so is every call when the note cannot
+        be looked up (fail closed: never a second note). The policy is checked again before each write."""
         client, persona = self._client, self._persona
         assert client is not None
         content = _require_str(p, "content")
-        memory_id = None if p.get("id") in (None, "") else _require_id(p)
-        if memory_id:
-            reply = client.update(memory_id, content=content, persona=persona)
-        else:
-            reply = client.remember(content=content, persona=persona)
-        note_id = memory_id or first_memory_id(reply)
+        asked = None if p.get("id") in (None, "") else _require_id(p)
+
+        try:
+            startup_text = client.startup(persona, timeout=_STARTUP_TOOL_TIMEOUT_S)
+        except KijitoError as exc:
+            return _refused_update("pointer_unreadable",
+                                   f"your current-state note could not be looked up in Kijito ({self._redact(str(exc))}), "
+                                   "so nothing was changed.",
+                                   kind=exc.kind, **({"status": exc.status} if exc.status else {}))
+        current = read_current_state(startup_text)
+        if current["state"] == "unknown":
+            return _refused_update("pointer_unreadable",
+                                   "Kijito's catch-up did not say which memory is your current-state note, so nothing "
+                                   "was changed; try again shortly.")
+        if asked is not None and (current["state"] != "set" or int(asked) != int(current["id"])):
+            if current["state"] == "set":
+                return _refused_update("not_current_state_note",
+                                       f"this tool edits only your current-state note [{current['id']}]; to fix another "
+                                       "memory use kijito_correct.", current_state_note=current["id"])
+            return _refused_update("not_current_state_note",
+                                   "this tool edits only your current-state note, and none is set yet (leave out the id "
+                                   "to start one); to fix another memory use kijito_correct.")
+        self._recheck_before_write(recheck)  # the lookup was network I/O: decide again before the first write
+
+        if current["state"] == "set":
+            note_id = current["id"]
+            reply = client.update(note_id, content=content, persona=persona)
+            return {"result": f"{untrusted_tool_text('reply', reply)}\nCurrent-state note: [{note_id}]. Its text was "
+                              "replaced in place; the catch-up shows it first in each new session.",
+                    "id": note_id, "created": False, "designated": True, _WRITTEN: {"id": note_id, "designated": True}}
+
+        reply = client.remember(content=content, persona=persona, tags=[SETUP_RECORD_TAG])
         saved = untrusted_tool_text("reply", reply)
+        note_id = None if reply.lstrip().startswith("Deduplicated") else first_memory_id(reply)
         if not note_id or not is_valid_id(note_id):
-            logger.info("kijito: kijito_update saved a note but the reply named no id")
-            return {"ok": False, "result": saved, "updated": True, "designated": False,
-                    "error": ("kijito_update saved the note, but Kijito's reply named no memory id, so it was not "
-                              "made the current-state note.")}
-        if recheck is not None:
-            decision = recheck()
-            if not decision.allowed:
-                raise _Denied(decision)
+            # Never designate a memory this call did not create.
+            logger.info("kijito: kijito_update saved a note but the reply named no new memory id")
+            return {"ok": False, "result": saved, "updated": True, "designated": False, _WRITTEN: {"designated": False},
+                    "error": "kijito_update's reply named no new memory id, so no note was made the current-state note."}
+        try:
+            self._recheck_before_write(recheck)  # the note was just written: decide again before the second write
+        except _Denied as exc:
+            raise _DeniedAfterWrite(exc.decision, {"id": note_id, "designated": False}) from None
         try:
             client.set_pointer(note_id, persona)
         except KijitoError as exc:
             message = self._redact(exc)
             logger.info("kijito: kijito_update saved [%s] but did not set it as the current-state note: %s", note_id, message)
             return {"ok": False, "result": saved, "id": note_id, "updated": True, "designated": False,
+                    _WRITTEN: {"id": note_id, "designated": False},
                     "error": f"kijito_update saved note [{note_id}], but it was not made the current-state note. {message}",
                     "kind": exc.kind, **({"status": exc.status} if exc.status else {})}
-        return {"result": f"{saved}\nCurrent-state note: [{note_id}]. The catch-up shows it first in each new session.",
-                "id": note_id, "created": memory_id is None, "designated": True}
+        return {"result": f"{saved}\nCurrent-state note: [{note_id}] (a new note). The catch-up shows it first in each "
+                          "new session.",
+                "id": note_id, "created": True, "designated": True, _WRITTEN: {"id": note_id, "designated": True}}
+
+    @staticmethod
+    def _recheck_before_write(recheck: Optional[Callable[[], Decision]]) -> None:
+        if recheck is not None:
+            decision = recheck()
+            if not decision.allowed:
+                raise _Denied(decision)
 
     def _authorize(self, access: str, scope: Dict[str, Any], *, generation: Optional[int] = None) -> Decision:
         """The policy decision for a tool call, from host context only (never the tool arguments)."""
@@ -555,6 +621,21 @@ class KijitoMemoryProvider(MemoryProvider):
         logger.info("kijito: %s refused (%s)", tool_name, decision.reason)
         return _json({"ok": False, "denied": True, "reason": decision.reason,
                       "error": f"{tool_name} was not run. {decision.message}"})
+
+    def _denied_after_write(self, tool_name: str, decision: Decision, note: Dict[str, Any]) -> str:
+        """The conversation lost write access after the note was written: say what was saved (its id only,
+        never Kijito's reply), rather than that nothing ran."""
+        logger.info("kijito: %s wrote its note, then this conversation lost write access (%s)", tool_name, decision.reason)
+        note_id = note.get("id")
+        if not note_id:
+            what = f"{tool_name} saved a note"
+        elif note.get("designated"):
+            what = f"{tool_name} saved current-state note [{note_id}]"
+        else:
+            what = f"{tool_name} saved the note as [{note_id}] but did not make it the current-state note"
+        return _json({"ok": False, "denied": True, "reason": decision.reason, "updated": True,
+                      "designated": bool(note.get("designated")), **({"id": note_id} if note_id else {}),
+                      "error": f"{what}; this conversation can no longer change memory."})
 
     # ---- setup & config -------------------------------------------------------------------
 
@@ -589,8 +670,11 @@ class KijitoMemoryProvider(MemoryProvider):
             sys.stdout.flush()
             name = sys.stdin.readline().strip() or suggested
         print()
-        run_setup(deps, name=name)  # ends with the saved memory's id and the next step, or says what failed
+        result = run_setup(deps, name=name)  # ends with the saved memory's id and the next step, or says what failed
         print()
+        # Hermes ignores what post_setup returns, so a failure would otherwise exit 0: exit with setup's code.
+        if result.exit_code:
+            raise SystemExit(result.exit_code)
 
     def get_status_config(self, provider_config: Any) -> Dict[str, Any]:
         from hermes_constants import get_hermes_home
