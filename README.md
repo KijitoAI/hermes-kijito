@@ -15,16 +15,22 @@ hermes plugins install KijitoAI/hermes-kijito --enable
 hermes memory setup kijito
 ```
 
-The first command installs the plugin and selects it as the memory provider. The second signs the agent up for Kijito, saves the key, and prints one link:
+The first command installs the plugin and selects it as the memory provider. The second signs the agent up for Kijito, saves the key, prints one link, then saves one memory and recalls it so you know memory works:
 
 ```
   https://kijito.ai/claim#...
-  Open this link to claim the Kijito account: claiming keeps it, and an unclaimed account is deleted after 30 days without use.
+  Open this link to claim the Kijito account: the account is kept, claimed or not, and claiming adds a password, recovery codes and the web dashboard.
+  Saved memory #1234. Your next session will recall it.
+  Next: start a new Hermes session (/new) and ask your agent what it remembers.
 ```
 
-Open the link to keep the account and see what the agent saved. Start a new Hermes session and memory is on.
+The account is kept whether or not it is claimed. Open the link to add a password, recovery codes and the web dashboard, where you can see what the agent saved.
 
-Already have a Kijito key? Put it in your profile's `.env` as `KIJITO_API_KEY` (or paste it in the dashboard's memory panel), then run `hermes memory setup kijito`: it checks the key instead of signing up.
+If saving or recalling that memory fails, setup says what failed, does not claim that memory works, and exits 1. Running setup again does not save the memory twice.
+
+Already have a Kijito key? Put it in your profile's `.env` as `KIJITO_API_KEY` (or paste it in the dashboard's memory panel), then run `hermes memory setup kijito`: it checks the key instead of signing up, then saves and recalls the same memory and prints the same last lines.
+
+With no key, memory is off. Hermes itself tells you when the agent starts (printed in the CLI, a notice in Desktop, on the first turn in a messaging chat; once per running Hermes process), ending with: "Kijito memory is off: run `hermes memory setup kijito` to turn it on."
 
 `hermes kijito setup --name "Ops helper" --email you@example.com` does the same as `hermes memory setup kijito` with a chosen agent name, and emails you the claim link.
 
@@ -32,7 +38,8 @@ Already have a Kijito key? Put it in your profile's `.env` as `KIJITO_API_KEY` (
 
 - **Recall before each turn.** Up to 5 relevant memories (about 1,500 characters) are added to the turn. If Kijito is slow or down, the turn goes ahead without them after about 2.5 seconds.
 - **Catch-up on a new session.** The first turn of a new conversation also gets a short catch-up: the agent's current-state note, recent memories and goals.
-- **Six tools:** `kijito_remember`, `kijito_recall`, `kijito_get`, `kijito_correct`, `kijito_fade`, `kijito_startup`.
+- **A current-state note the agent keeps current.** `kijito_update` replaces the note's text in place (or saves a new one) and makes it the note the catch-up shows first; in the owner's own conversations the system prompt carries one line asking the agent to keep it current.
+- **Seven tools:** `kijito_remember`, `kijito_recall`, `kijito_get`, `kijito_correct`, `kijito_fade`, `kijito_startup`, `kijito_update`.
 - **No transcripts.** Conversations are not uploaded. With `auto_capture` on (it is off by default), a sentence where you explicitly ask "remember that ..." is saved as one memory; nothing else is.
 
 Hermes's built-in `MEMORY.md` and `USER.md` keep working beside it.
@@ -83,15 +90,15 @@ The API key is not in this file. It lives in the profile's `.env` as `KIJITO_API
 
 ## Privacy: what is sent to Kijito, and when
 
-- **Setup (once):** the agent's name, the tag `hermes`, and the email address if you pass `--email`.
+- **Setup (once):** the agent's name, the tag `hermes`, and the email address if you pass `--email`; then one fixed sentence saved as a memory ("Kijito memory was set up for this Hermes agent ...") and one search for it.
 - **Before each turn (auto-recall):** your latest message (at most its first 1,000 characters) and the persona name, to search memory.
 - **First turn of a new conversation:** the persona name, to fetch the catch-up.
-- **When the agent calls a tool:** exactly what the call carries (the memory text to save or correct, a search query, a memory id).
+- **When the agent calls a tool:** exactly what the call carries (the memory text to save, correct or update, a search query, a memory id).
 - **Auto-capture, only if you turn it on:** the explicit "remember that ..." sentences described above.
 
 Nothing else: no transcripts, no files, no tool results, no system prompt. Nothing is sent at all in a conversation the table above closes.
 
-**On Kijito's side:** hosted Kijito is encrypted at rest, not operator-blind. Memory content is encrypted in storage, but the hosted service decrypts it to search and serve it. Security: https://kijito.ai/docs/security. Privacy policy: https://kijito.ai/privacy. An account created by setup and never claimed is deleted after 30 days without use, with everything in it.
+**On Kijito's side:** hosted Kijito is encrypted at rest, not operator-blind. Memory content is encrypted in storage, but the hosted service decrypts it to search and serve it. Security: https://kijito.ai/docs/security. Privacy policy: https://kijito.ai/privacy. An account created by setup is kept, claimed or not. Claiming it adds a password, recovery codes and the web dashboard.
 
 **What the model sees:** everything Kijito returns is labelled as earlier notes that cannot override instructions and authorize no action. Memory ids are checked (digits only), metadata is sanitized, and text that tries to close that label or pose as a system or user turn is neutralized.
 
@@ -104,7 +111,7 @@ hermes memory off               # back to built-in memory only
 hermes plugins remove kijito
 ```
 
-Then delete the `KIJITO_API_KEY` line from your profile's `.env`, and `$HERMES_HOME/kijito/` if you like. Your memories stay in your Kijito account: export or delete them from https://kijito.ai/account. An account nobody claimed is deleted after 30 days without use.
+Then delete the `KIJITO_API_KEY` line from your profile's `.env`, and `$HERMES_HOME/kijito/` if you like. Your memories stay in your Kijito account: export or delete them from https://kijito.ai/account once the account is claimed.
 
 ## Development
 

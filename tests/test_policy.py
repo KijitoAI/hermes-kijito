@@ -108,7 +108,8 @@ def test_group_chat_denies_every_tool_without_touching_the_network(make_provider
     p.on_turn_start(1, "hi", author_id=OWNER_TG, author_is_bot=False)
     for tool, args in [("kijito_recall", {"query": "x"}), ("kijito_get", {"id": "1"}), ("kijito_startup", {}),
                        ("kijito_remember", {"content": "x"}), ("kijito_correct", {"id": "1", "content": "y"}),
-                       ("kijito_fade", {"id": "1"})]:
+                       ("kijito_fade", {"id": "1"}), ("kijito_update", {"id": "1", "content": "Now: x."}),
+                       ("kijito_update", {"content": "Now: x."})]:
         out = _call(p, tool, args, caller_gsk=TG_GROUP["gateway_session_key"])
         assert out["ok"] is False and out["denied"] is True, tool
     assert fake.requests == []
@@ -168,6 +169,8 @@ def test_tool_arguments_cannot_spoof_identity(make_provider, fake, spoof):
     assert out["denied"] is True
     out = _call(p, "kijito_remember", {"content": "x", **spoof}, caller_gsk=TG_GROUP["gateway_session_key"])
     assert out["denied"] is True
+    out = _call(p, "kijito_update", {"content": "x", "id": "1", **spoof}, caller_gsk=TG_GROUP["gateway_session_key"])
+    assert out["denied"] is True
     assert fake.requests == []
 
 
@@ -226,6 +229,54 @@ def test_background_runs_never_write(make_provider, fake):
     p = make_provider(CRON, allow_unknown_audience=True)
     out = _call(p, "kijito_remember", {"content": "x"})
     assert out["denied"] is True and out["reason"] == "background_run"
+    out = _call(p, "kijito_update", {"content": "x", "id": "1"})
+    assert out["denied"] is True and out["reason"] == "background_run"
+    assert fake.requests == []
+
+
+# ---- kijito_update carries the same guard as kijito_remember (M683) ------------------------------
+
+@pytest.mark.parametrize("init,author,config", [
+    (TG_GROUP, OWNER_TG, {"owner_ids": OWNERS}),
+    (TG_GROUP, OWNER_TG, {"owner_ids": OWNERS, "recall_in_shared_conversations": True}),
+    (TG_GROUP, OWNER_TG, {"owner_ids": OWNERS, "recall_in_shared_conversations": True, "allow_unknown_audience": True}),
+    (TG_DM_STRANGER, "999888777", {"owner_ids": OWNERS, "recall_in_shared_conversations": True}),
+    (TG_DM_OWNER, OWNER_TG, {}),
+    (TG_DM_OWNER, "555", {"owner_ids": OWNERS}),
+    (NO_CONTEXT, None, {}),
+    (API_SERVER, None, {}),
+])
+def test_update_is_refused_exactly_as_remember_is(make_provider, fake, init, author, config):
+    """A write from a shared conversation (or any caller remember refuses) is refused the same way."""
+    _routes(fake)
+    p = make_provider(init, **config)
+    if author is not None:
+        p.on_turn_start(1, "hi", author_id=author, author_is_bot=False)
+    gsk = init.get("gateway_session_key")
+    scope = {"caller_gsk": gsk} if gsk else {}
+    remember = _call(p, "kijito_remember", {"content": "x"}, **scope)
+    update = _call(p, "kijito_update", {"content": "x", "id": "5"}, **scope)
+    assert remember["denied"] is True
+    assert {k: v for k, v in update.items() if k != "error"} == {k: v for k, v in remember.items() if k != "error"}
+    assert update["error"].replace("kijito_update", "TOOL") == remember["error"].replace("kijito_remember", "TOOL")
+    assert fake.requests == []
+
+
+def test_update_stops_before_designating_when_the_turn_changes_after_the_edit(make_provider, fake):
+    """Two writes: the policy is checked again between them, so a new author mid-call gets no designation."""
+    p = make_provider(TG_DM_OWNER, owner_ids=OWNERS, startup_on_session_start=False)
+    p.on_turn_start(1, "hi", author_id=OWNER_TG, author_is_bot=False)
+
+    def patch_route(seen):
+        p.on_turn_start(2, "x", author_id="555", author_is_bot=False)  # another person's turn starts
+        return Reply(200, {"result": "Updated [5]"})
+
+    fake.on("PATCH", "/api/memory/5", patch_route)
+    fake.on("POST", "/api/persona/pointer", Reply(200, {"result": "ok"}))
+    out = _call(p, "kijito_update", {"id": "5", "content": "Now: x."}, caller_gsk=TG_DM_OWNER["gateway_session_key"])
+    assert out["denied"] is True and out["reason"] == "stale_audience"
+    assert [(r.method, r.path) for r in fake.requests] == [("PATCH", "/api/memory/5")]
+    assert "Updated [5]" not in json.dumps(out)
 
 
 # ---- auto-capture follows the same rules ------------------------------------------------------

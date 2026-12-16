@@ -2,9 +2,11 @@
 
     python tests/live/live_roundtrip.py --scratch DIR
 
-Signs up a throwaway agent (ref "hermes-test"), then: kijito_startup, remember, recall, correct,
-recall (the correction comes back, the original does not), get, auto-recall, fade. Finally it
-declines the account through the claim secret (deleting it) and checks the key is refused.
+Signs up a throwaway agent (ref "hermes-test") through setup, which also saves and recalls its first
+memory, then: kijito_startup, remember, recall, correct, recall (the correction comes back, the
+original does not), get, auto-recall, fade, kijito_update (a new current-state note, then edited in
+place, then shown by kijito_startup). Finally it declines the account through the claim secret
+(deleting it) and checks the key is refused.
 
 The API key and the claim secret are written only to 0600 files in DIR, never printed, and the
 files are deleted at the end. Prints statuses only. Uses one sign-up (Kijito allows 3 an hour per
@@ -70,14 +72,16 @@ def main() -> int:
                            err=lambda line: print(f"setup error: {line}"), agent_identity="")
     result = setup.run_setup(deps, name=agent_name, ref="hermes-test")
     step("signup", result.status)
-    if result.status != "signed_up":
+    # A failed first-memory round trip still created the account: carry on, so it is declined below.
+    if result.status not in ("signed_up", "roundtrip_failed") or not claim_lines:
         return 1
     claim_url = claim_lines[0]
     write_secret(claim_file, claim_url)
     claim_secret = claim_url.split("#", 1)[1]
     key = secrets["KIJITO_API_KEY"]
     step("claim_url_shape", "ok" if claim_url.startswith("https://kijito.ai/claim#") else "unexpected")
-    step("output_lines", f"{len(claim_lines)} (claim URL + one sentence)")
+    step("output_lines", f"{len(claim_lines)} (claim URL, one sentence, saved memory id, next step)")
+    step("setup payoff", claim_lines[2] if len(claim_lines) > 2 else "missing (see setup error above)")
 
     try:
         os.environ["KIJITO_API_KEY"] = key
@@ -124,6 +128,17 @@ def main() -> int:
 
         out = tool("kijito_fade", {"id": corrected})
         step("fade", f"ok={out['ok']}")
+
+        # kijito_update: a current-state note, designated, then edited in place; the catch-up shows it
+        out = tool("kijito_update", {"content": "CURRENT STATE: hermes-kijito live test, first note. Next: decline."})
+        note = out.get("id")
+        step("update (new note)", f"ok={out['ok']} id={'present' if note else 'missing'} designated={out.get('designated')}")
+        out = tool("kijito_update", {"id": note, "content": "CURRENT STATE: hermes-kijito live test, edited in place. "
+                                                            "Next: decline."})
+        step("update (edit in place)", f"ok={out['ok']} same_id={out.get('id') == note} designated={out.get('designated')}")
+        out = tool("kijito_startup", {})
+        text = out.get("result", "")
+        step("startup shows the note", f"edited_text={'edited in place' in text} id_shown={f'[{note}]' in text}")
     finally:
         # ---- decline the account (deletes it), then prove the key is dead ----
         req = urllib.request.Request(

@@ -1,9 +1,10 @@
 """``hermes memory setup kijito`` / ``hermes kijito setup``: sign the agent up (or verify an
-existing key), store the key the way Hermes stores provider keys, and select the provider.
+existing key), store the key the way Hermes stores provider keys, select the provider, then prove
+memory works with one remember + recall round trip on the account.
 
 The key is written once, to the profile's ``.env`` as ``KIJITO_API_KEY`` through Hermes's own
-``.env`` writer (0600 from creation), and is never printed or logged. A fresh sign-up prints only
-the claim URL and one sentence.
+``.env`` writer (0600 from creation), and is never printed or logged. A fresh sign-up prints the
+claim URL and one sentence, then the saved memory's id and what to do next.
 """
 
 from __future__ import annotations
@@ -13,14 +14,18 @@ import sys
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from ._client import DEFAULT_BASE_URL, KijitoClient, KijitoError, normalize_base_url
+from ._client import DEFAULT_BASE_URL, KijitoClient, KijitoError, first_memory_id, normalize_base_url
 from ._config import KEY_ENV_VAR, PROVIDER_NAME, default_persona, load_config, sanitize_persona, save_values
 from ._redact import Redactor
 from ._status import profile_name
 
 SIGNUP_REF = "hermes"
-CLAIM_SENTENCE = ("Open this link to claim the Kijito account: claiming keeps it, and an unclaimed account is "
-                  "deleted after 30 days without use.")
+CLAIM_SENTENCE = ("Open this link to claim the Kijito account: the account is kept, claimed or not, and claiming "
+                  "adds a password, recovery codes and the web dashboard.")
+NEXT_STEP = "Next: start a new Hermes session (/new) and ask your agent what it remembers."
+# The first memory setup saves and recalls. Stable text, saved idempotently: running setup again reuses it.
+FIRST_MEMORY = ("Kijito memory was set up for this Hermes agent: setup saved this memory and recalled it to check "
+                "that memory works.")
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 
@@ -41,7 +46,9 @@ class SetupDeps:
 @dataclass
 class SetupResult:
     exit_code: int
-    status: str  # signed_up | verified | key_rejected | unreachable | signup_refused | config_write_failed | invalid_input
+    # signed_up | verified | key_rejected | unreachable | signup_refused | config_write_failed | invalid_input
+    # | roundtrip_failed (the key works, but saving + recalling the first memory did not)
+    status: str
 
 
 def run_setup(deps: SetupDeps, *, name: Optional[str] = None, email: Optional[str] = None,
@@ -52,6 +59,15 @@ def run_setup(deps: SetupDeps, *, name: Optional[str] = None, email: Optional[st
     def fail(status: str, message: str) -> SetupResult:
         deps.err(redactor(message))
         return SetupResult(1, status)
+
+    def payoff(client: KijitoClient, persona: str, status: str) -> SetupResult:
+        ok, message = _round_trip(client, persona)
+        if not ok:
+            return fail("roundtrip_failed", f"{message} Memory is not confirmed yet. Run `hermes memory setup kijito` "
+                                            "again to retry, or `hermes kijito status` to check the connection.")
+        deps.out(message)
+        deps.out(NEXT_STEP)
+        return SetupResult(0, status)
 
     cfg = load_config(deps.hermes_home)
     if base_url is not None and not normalize_base_url(base_url):
@@ -85,7 +101,7 @@ def run_setup(deps: SetupDeps, *, name: Optional[str] = None, email: Optional[st
         except Exception as exc:
             return fail("config_write_failed", f"The key works, but the config could not be updated: {exc}")
         deps.out("Kijito is connected: the saved API key works." + (" Kijito is now the memory provider." if changed else ""))
-        return SetupResult(0, "verified")
+        return payoff(client, cfg.persona or default_persona(deps.agent_identity), "verified")
 
     # ---- no key: sign the agent up ----
     agent_name = (name or "").strip() or cfg.persona or default_persona(deps.agent_identity)
@@ -115,10 +131,33 @@ def run_setup(deps: SetupDeps, *, name: Optional[str] = None, email: Optional[st
         return fail("config_write_failed",
                     f"Signed up and saved the key, but the Hermes config could not be updated: {exc}")
 
-    # Person-facing output: the claim URL and one sentence, nothing else.
+    # Person-facing output: the claim URL and one sentence first, then the proof that memory works.
     deps.out(claim_url)
     deps.out(CLAIM_SENTENCE)
-    return SetupResult(0, "signed_up")
+    return payoff(make_client(base_url=url, api_key=api_key, timeout=20.0, redactor=redactor), persona, "signed_up")
+
+
+def _round_trip(client: KijitoClient, persona: str) -> tuple[bool, str]:
+    """One remember + one recall on the account: (True, the line to print) only when the recall
+    returns the saved memory; otherwise (False, what failed)."""
+    try:
+        reply = client.remember(content=FIRST_MEMORY, persona=persona, idempotent=True, timeout=20.0)
+    except KijitoError as exc:
+        return False, f"Could not save a first memory: {exc}"
+    memory_id = first_memory_id(reply)
+    if not memory_id:
+        return False, "Kijito saved a first memory but its reply named no memory id."
+    # An exact repeat (setup run again) is not saved twice; Kijito returns the memory already saved.
+    existing = reply.lstrip().startswith("Deduplicated")
+    try:
+        items = client.recall(query=FIRST_MEMORY, persona=persona, limit=10, timeout=20.0)
+    except KijitoError as exc:
+        return False, f"Saved memory #{memory_id}, but recalling it failed: {exc}"
+    if not any(str(item.get("id")) == memory_id for item in items):
+        return False, f"Saved memory #{memory_id}, but recalling it did not find it."
+    if existing:
+        return True, f"Memory #{memory_id} is saved (from an earlier run). Your next session will recall it."
+    return True, f"Saved memory #{memory_id}. Your next session will recall it."
 
 
 def _signup_refusal(exc: KijitoError) -> str:

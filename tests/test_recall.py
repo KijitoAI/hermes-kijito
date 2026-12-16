@@ -170,3 +170,27 @@ def test_system_prompt_block_describes(make_provider, plugin):
 def test_system_prompt_block_omitted_where_memory_is_closed(make_provider):
     from helpers import TG_GROUP
     assert make_provider(TG_GROUP).system_prompt_block() == ""
+
+
+# ---- the current-state line (M683) and the no-key message (M684 b) ----------------------------
+
+def test_system_prompt_asks_the_owner_to_keep_the_current_state_note_current(make_provider, plugin):
+    block = make_provider(CLI).system_prompt_block()
+    assert plugin.STATE_NOTE_LINE in block
+    assert "current-state note" in plugin.STATE_NOTE_LINE and "kijito_update" in plugin.STATE_NOTE_LINE
+    assert "kijito_update" in block.splitlines()[1]  # listed with the other tools
+
+
+def test_system_prompt_update_line_only_where_the_agent_may_write(make_provider, plugin):
+    from helpers import TG_GROUP
+    shared = make_provider(TG_GROUP, owner_ids=["telegram:111222333"], recall_in_shared_conversations=True)
+    block = shared.system_prompt_block()
+    assert block and plugin.STATE_NOTE_LINE not in block  # memory is readable there, never writable
+    unknown = make_provider({"platform": ""}, allow_unknown_audience=True)
+    assert plugin.STATE_NOTE_LINE in unknown.system_prompt_block()
+
+
+def test_unavailable_reason_leads_with_the_next_step(plugin):
+    reason = plugin.KijitoMemoryProvider().unavailable_reason()
+    assert reason.startswith("Kijito memory is off: run `hermes memory setup kijito` to turn it on.")
+    assert "kjt_" not in reason and "KIJITO_API_KEY=" not in reason
