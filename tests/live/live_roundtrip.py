@@ -2,9 +2,12 @@
 
     python tests/live/live_roundtrip.py --scratch DIR
 
-Signs up a throwaway agent (ref "hermes-test"), then: kijito_startup, remember, recall, correct,
-recall (the correction comes back, the original does not), get, auto-recall, fade. Finally it
-declines the account through the claim secret (deleting it) and checks the key is refused.
+Signs up a throwaway agent (ref "hermes-test") through setup, which also saves and recalls its first
+memory, then: kijito_startup, remember, recall, correct, recall (the correction comes back, the
+original does not), get, auto-recall, fade, kijito_update (a new current-state note, edited in place
+with and without its id, another memory's id refused, shown by kijito_startup), then the automatic
+catch-up of a new conversation (it must open with the note's id). Finally it declines the account
+through the claim secret (deleting it) and checks the key is refused.
 
 The API key and the claim secret are written only to 0600 files in DIR, never printed, and the
 files are deleted at the end. Prints statuses only. Uses one sign-up (Kijito allows 3 an hour per
@@ -19,6 +22,7 @@ import importlib
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -70,14 +74,16 @@ def main() -> int:
                            err=lambda line: print(f"setup error: {line}"), agent_identity="")
     result = setup.run_setup(deps, name=agent_name, ref="hermes-test")
     step("signup", result.status)
-    if result.status != "signed_up":
+    # A failed first-memory round trip still created the account: carry on, so it is declined below.
+    if result.status not in ("signed_up", "roundtrip_failed") or not claim_lines:
         return 1
     claim_url = claim_lines[0]
     write_secret(claim_file, claim_url)
     claim_secret = claim_url.split("#", 1)[1]
     key = secrets["KIJITO_API_KEY"]
     step("claim_url_shape", "ok" if claim_url.startswith("https://kijito.ai/claim#") else "unexpected")
-    step("output_lines", f"{len(claim_lines)} (claim URL + one sentence)")
+    step("output_lines", f"{len(claim_lines)} (claim URL, one sentence, provider, saved memory id, next step)")
+    step("setup payoff", claim_lines[3] if len(claim_lines) > 3 else "missing (see setup error above)")
 
     try:
         os.environ["KIJITO_API_KEY"] = key
@@ -124,6 +130,39 @@ def main() -> int:
 
         out = tool("kijito_fade", {"id": corrected})
         step("fade", f"ok={out['ok']}")
+
+        # kijito_update: a current-state note, designated, then edited in place; any other id refused
+        out = tool("kijito_update", {"content": "CURRENT STATE: hermes-kijito live test, first note. Next: decline."})
+        note = out.get("id")
+        step("update (new note)", f"ok={out['ok']} id={'present' if note else 'missing'} created={out.get('created')} "
+                                  f"designated={out.get('designated')}")
+        out = tool("kijito_update", {"id": note, "content": "CURRENT STATE: hermes-kijito live test, edited in place. "
+                                                            "Next: decline."})
+        step("update (edit in place, with the id)", f"ok={out['ok']} same_id={out.get('id') == note} "
+                                                    f"created={out.get('created')}")
+        out = tool("kijito_update", {"id": corrected, "content": "CURRENT STATE: this must not land."})
+        step("update (another memory's id)", f"refused={out.get('reason') == 'not_current_state_note'} "
+                                             f"names_note={f'[{note}]' in out.get('error', '')}")
+        out = tool("kijito_update", {"content": "CURRENT STATE: hermes-kijito live test, edited again without the id. "
+                                                "Next: decline."})
+        step("update (edit in place, no id)", f"ok={out['ok']} same_id={out.get('id') == note} created={out.get('created')}")
+        out = tool("kijito_startup", {})
+        text = out.get("result", "")
+        step("startup shows the note", f"edited_text={'edited again without the id' in text} id_shown={f'[{note}]' in text}")
+
+        # the automatic catch-up of a NEW conversation (prefetch) opens with the note, within startup_max_chars
+        provider.on_session_switch("live-2", reset=True)
+        provider.on_turn_start(1, "where were we", author_id=None)
+        injected = provider.prefetch("where were we")
+        if "<kijito-catch-up>" not in injected:  # a slow catch-up is injected on the next turn instead
+            time.sleep(8)
+            provider.on_turn_start(2, "where were we", author_id=None)
+            injected = provider.prefetch("where were we")
+        catch_up = injected.split("</kijito-catch-up>")[0]
+        lines = catch_up.split("\n")
+        step("auto catch-up names the note", f"lead_line={len(lines) > 2 and lines[2] == f'Current-state note: [{note}]'} "
+                                             f"note_text={'edited again without the id' in catch_up} "
+                                             f"chars={len(catch_up) + len('</kijito-catch-up>')}")
     finally:
         # ---- decline the account (deletes it), then prove the key is dead ----
         req = urllib.request.Request(

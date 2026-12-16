@@ -21,8 +21,6 @@ def kijito_command(args) -> None:
 
         result = run_setup(hermes_deps(home), name=getattr(args, "name", None), email=getattr(args, "email", None),
                            base_url=getattr(args, "base_url", None))
-        if result.exit_code == 0:
-            print("  Start a new session to activate.")
         sys.exit(result.exit_code)
     if sub == "status":
         from agent.secret_scope import get_secret

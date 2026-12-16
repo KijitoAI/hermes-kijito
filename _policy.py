@@ -1,5 +1,5 @@
 """One authorization policy for every path into Kijito memory: auto-recall, catch-up, auto-capture
-and all six tools.
+and all seven tools.
 
 Kijito memory belongs to the agent's owner. Who is asking is read only from context HERMES hands
 the provider (``initialize()`` keywords, ``on_turn_start()`` keywords, ``sync_turn()``'s
