@@ -138,6 +138,18 @@ _NEXT_SECTION = re.compile(r"^## ", re.MULTILINE)
 # (this block carries its own untrusted label) and how the pointer was designated.
 _SECTION_PROSE = (re.compile(r"^Blocks fenced with UNTRUSTED-DATA "),
                   re.compile(r"^_The memory you designated as your current-state pointer"))
+# The engine's pointer renders for a note that cannot be edited (server/tools/startup.py
+# _render_pointer_section, core/pointers.py startup_mismatch_notice): gone from the account, another
+# persona's, or retired as believed-false with no live correction of this persona's.
+_NOT_EDITABLE = (
+    (re.compile(r"^The designated memory \[[0-9]{1,19}\] is no longer in this account", re.MULTILINE), "missing"),
+    (re.compile(r"^The memory designated as your current-state pointer \(\[[0-9]{1,19}\]\) does not belong to "
+                r"this persona", re.MULTILINE), "not_yours"),
+    (re.compile(r"^⚠ RETIRED \(believed-false", re.MULTILINE), "retired"),
+)
+# The guide's "start each session with kijito_startup" line: the provider has just run it, and a second
+# call in the conversation would count as a second session in Kijito.
+_START_EACH_SESSION_LINE = re.compile(r"^\*\*Start each session:\*\* call `kijito_startup`")
 
 
 def _mask_fenced(text: str) -> str:
@@ -160,9 +172,10 @@ def _compact_section(section: str, masked: str) -> str:
 def read_current_state(text: Optional[str]) -> dict:
     """The persona's current-state note in a kijito_startup reply. Never invents an id.
 
-    ``{"state": "set", "id", "section", "rest"}`` when the reply carries it; ``{"state": "none"}`` when
-    the reply says the persona has none; ``{"state": "unknown"}`` when it says neither (memory content
-    withheld, an older server, a partial reply)."""
+    ``{"state": "set", "id", "section", "rest"}`` when the reply carries it (plus ``"not_editable"``:
+    "missing" | "not_yours" | "retired" when the engine shows no live note of this persona's there);
+    ``{"state": "none"}`` when the reply says the persona has none; ``{"state": "unknown"}`` when it says
+    neither (memory content withheld, an older server, a partial reply)."""
     text = text or ""
     masked = _mask_fenced(text)
     head = _POINTER_HEADER.search(masked)
@@ -171,9 +184,20 @@ def read_current_state(text: Optional[str]) -> dict:
         nxt = _NEXT_SECTION.search(masked, body_start)
         end = nxt.start() if nxt else len(text)
         rest = (text[:start].rstrip() + "\n\n" + text[end:].lstrip()).strip()
-        return {"state": "set", "id": head.group(1),
-                "section": _compact_section(text[start:end], masked[start:end]), "rest": rest}
+        current = {"state": "set", "id": head.group(1),
+                   "section": _compact_section(text[start:end], masked[start:end]), "rest": rest}
+        why = next((reason for pattern, reason in _NOT_EDITABLE if pattern.search(masked[start:end])), None)
+        if why:
+            current["not_editable"] = why
+        return current
     return {"state": "none"} if _NO_POINTER_LINE.search(masked) else {"state": "unknown"}
+
+
+def _drop_server_lines(text: str, patterns) -> str:
+    """The text without the server's own lines (outside fences) that match one of ``patterns``."""
+    masked = _mask_fenced(text).split("\n")
+    return "\n".join(line for i, line in enumerate(text.split("\n"))
+                     if not any(p.match((masked[i] if i < len(masked) else "").strip()) for p in patterns))
 
 
 def _clip_block(text: str, limit: int) -> str:
@@ -186,7 +210,7 @@ def build_startup_block(text: str, budget: int) -> str:
     """Bounded session catch-up block from kijito_startup text, quoted line by line. When the reply
     carries the persona's current-state note, the block opens with ``Current-state note: [N]`` and that
     section (trimmed to fit), and the rest of the reply fills what budget remains."""
-    trimmed = (text or "").strip()
+    trimmed = _drop_server_lines(text or "", (_START_EACH_SESSION_LINE,)).strip()
     if not trimmed:
         return ""
     open_tag, close_tag = "<kijito-catch-up>", "</kijito-catch-up>"

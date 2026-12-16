@@ -54,8 +54,10 @@ def fence(body: str, *, source: str, item_id=None, trust: str = "memory-content"
     return f"{open_marker}\n{body}\n{close_marker}"
 
 
-def startup_text(persona: str = "testbot", *, pointer=None, recall=(), withheld: bool = False) -> str:
-    """``pointer`` is ``(id, content)`` for a designated current-state note; ``recall`` is ``[(id, content)]``."""
+def startup_text(persona: str = "testbot", *, pointer=None, recall=(), withheld: bool = False,
+                 pointer_render: str = "") -> str:
+    """``pointer`` is ``(id, content)`` for a designated current-state note; ``recall`` is ``[(id, content)]``;
+    ``pointer_render`` is the engine's state for the note: "" (live), "missing", "not_yours", "retired", "faded"."""
     sections = [STARTUP_TEXTS["accountNotice"], STARTUP_TEXTS["essentialGuide"],
                 "\n".join(["## Your Identity\n",
                            "Persona: " + fence(persona, source="persona-label", trust="persona-label", inline=True),
@@ -67,10 +69,18 @@ def startup_text(persona: str = "testbot", *, pointer=None, recall=(), withheld:
         return "\n\n".join(sections)
     if pointer is not None:
         note_id, content = pointer
-        sections.append("\n".join([f"## Your current state (pointer [{note_id}])\n", STARTUP_TEXTS["fencePreamble"] + "\n",
-                                   STARTUP_TEXTS["pointerDesignated"] + "\n",
-                                   f"[{note_id}] imp=0.50 (2026-12-15T10:00:00+00:00)",
-                                   fence(content, source=f"persona:{persona}", item_id=note_id)]))
+        head = f"## Your current state (pointer [{note_id}])\n"
+        nudge_base = STARTUP_TEXTS["noPointerNudge"].replace("{persona}", persona).split(" None of your live memories")[0]
+        if pointer_render == "missing":
+            sections.append(head + STARTUP_TEXTS["pointerMissing"].replace("{id}", str(note_id)).replace("{persona}", persona))
+        elif pointer_render == "not_yours":
+            sections.append(head + STARTUP_TEXTS["pointerMismatch"].replace("{id}", str(note_id)) + "\n" + nudge_base)
+        else:
+            marker = {"retired": [STARTUP_TEXTS["retiredBelievedFalse"]], "faded": [STARTUP_TEXTS["retiredFaded"]]}
+            sections.append("\n".join([head, STARTUP_TEXTS["fencePreamble"] + "\n", STARTUP_TEXTS["pointerDesignated"] + "\n",
+                                       f"[{note_id}] imp=0.50 (2026-12-15T10:00:00+00:00)",
+                                       *marker.get(pointer_render, []),
+                                       fence(content, source=f"persona:{persona}", item_id=note_id)]))
     nudge = "" if pointer is not None else "\n" + STARTUP_TEXTS["noPointerNudge"].replace("{persona}", persona)
     sections.append(f"## Your Session\nPersona: {persona}\nProject: (global)\nForgetting: halflife=30d, permanent "
                     f"threshold=0.85\nCapabilities: full (recall, remember, update, correct, fade, dream, hive){nudge}")

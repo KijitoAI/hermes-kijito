@@ -75,8 +75,9 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "description": (
             "Saves one memory to Kijito, this agent's durable memory, and returns its id. A memory holds one atomic "
             "idea (a decision, a fact, a preference, or where work stopped) and can be recalled by meaning in later "
-            "sessions, after a reset. Importance runs from 0 to 1: about 0.5 is ordinary useful context; 0.85 and "
-            "above never fades with time."),
+            "sessions, after a reset. Importance runs from 0 to 1: about 0.5 is useful context, and 0.85 and above "
+            "is for rules that must never be forgotten. Nothing leaves recall on its own: a memory goes only when it "
+            "is faded or corrected."),
         "parameters": {
             "type": "object", "additionalProperties": False, "required": ["content"],
             "properties": {
@@ -229,7 +230,18 @@ class _SessionMemory:
         self.job: Optional[_Job] = None  # the conversation's one kijito_startup: running, or done
         self.shown = False  # its catch-up block was injected, or never will be (kijito_update ran it)
         self.current: Optional[dict] = None  # read_current_state of its reply, then this plugin's designation
+        self.undesignated: Optional[str] = None  # a note kijito_update saved but could not designate: retried first
         self.update_lock = threading.Lock()  # kijito_update calls one at a time (two could each save a first note)
+
+    def corrected(self, old_id: str, new_id: Optional[str]) -> None:
+        """kijito_correct retired ``old_id`` and saved its correction ``new_id``. When ``old_id`` is this
+        conversation's current-state note, Kijito moves the designation to the correction (engine
+        pointers.follow_correction), and so does this conversation. A correction whose id is unknown leaves
+        the note unknown: kijito_update then refuses rather than edit the retired one."""
+        current = self.current
+        if current and current.get("state") == "set" and int(current["id"]) == int(old_id):
+            self.current = ({"state": "set", "id": new_id, "section": "", "rest": ""} if new_id
+                            else {"state": "unknown"})
 
 
 class KijitoMemoryProvider(MemoryProvider):
@@ -538,8 +550,12 @@ class KijitoMemoryProvider(MemoryProvider):
             memory_id = _require_id(p)
             content = _require_str(p, "content")
             reply = client.correct(memory_id, content=content, persona=persona)
-            return {"result": untrusted_tool_text("reply", reply), "corrected": memory_id,
-                    **_id_field(first_memory_id(reply, exclude=memory_id))}
+            new_id = first_memory_id(reply, exclude=memory_id)
+            # Correcting the current-state note moves Kijito's designation to the correction; follow it.
+            with self._lock:
+                session = self._session
+            session.corrected(memory_id, new_id if new_id and is_valid_id(new_id) else None)
+            return {"result": untrusted_tool_text("reply", reply), "corrected": memory_id, **_id_field(new_id)}
         if name == "kijito_fade":
             memory_id = _require_id(p)
             return {"result": untrusted_tool_text("reply", client.fade(memory_id, persona)), "id": memory_id}
@@ -601,6 +617,13 @@ class KijitoMemoryProvider(MemoryProvider):
             return _refused_update("pointer_unreadable",
                                    "this conversation's Kijito catch-up did not say which memory is your current-state "
                                    "note, so nothing was changed.")
+        if current["state"] == "set" and current.get("not_editable"):
+            # Never edit a retired record, another persona's memory, or a memory that is gone.
+            why = {"missing": "no longer in your Kijito account", "not_yours": "another persona's memory",
+                   "retired": "retired as believed-false (kept for the record)"}[current["not_editable"]]
+            return _refused_update("note_not_editable",
+                                   f"your current-state note [{current['id']}] is {why}, so it cannot be edited and "
+                                   "nothing was changed.", current_state_note=current["id"])
         if asked is not None and (current["state"] != "set" or int(asked) != int(current["id"])):
             if current["state"] == "set":
                 return _refused_update("not_current_state_note",
@@ -618,14 +641,30 @@ class KijitoMemoryProvider(MemoryProvider):
                               "replaced in place; the catch-up shows it first in each new session.",
                     "id": note_id, "created": False, "designated": True, _WRITTEN: {"id": note_id, "designated": True}}
 
-        reply = client.remember(content=content, persona=persona, tags=[SETUP_RECORD_TAG])
-        saved = untrusted_tool_text("reply", reply)
-        note_id = None if reply.lstrip().startswith("Deduplicated") else first_memory_id(reply)
-        if not note_id or not is_valid_id(note_id):
-            # Never designate a memory this call did not create.
-            logger.info("kijito: kijito_update saved a note but the reply named no new memory id")
-            return {"ok": False, "result": saved, "updated": True, "designated": False, _WRITTEN: {"designated": False},
-                    "error": "kijito_update's reply named no new memory id, so no note was made the current-state note."}
+        # No current-state note yet. A note this tool saved earlier in the conversation but could not designate is
+        # reused (its text replaced), so a failed designation never leaves a second note; otherwise save one,
+        # tagged as Kijito's setup text tags it, and designate it.
+        pending = session.undesignated
+        if pending:
+            try:
+                saved = untrusted_tool_text("reply", client.update(pending, content=content, persona=persona))
+            except KijitoError as exc:
+                if exc.status in (404, 410):  # that note is gone: the next call saves a new one
+                    session.undesignated = None
+                raise
+            note_id = pending
+        else:
+            reply = client.remember(content=content, persona=persona, tags=[SETUP_RECORD_TAG])
+            saved = untrusted_tool_text("reply", reply)
+            note_id = None if reply.lstrip().startswith("Deduplicated") else first_memory_id(reply)
+            if not note_id or not is_valid_id(note_id):
+                # Never designate a memory this call did not create.
+                logger.info("kijito: kijito_update saved a note but the reply named no new memory id")
+                return {"ok": False, "result": saved, "updated": True, "designated": False,
+                        _WRITTEN: {"designated": False},
+                        "error": "kijito_update's reply named no new memory id, so no note was made the current-state "
+                                 "note."}
+            session.undesignated = note_id  # until the designation below succeeds
         try:
             self._recheck_before_write(recheck)  # the note was just written: decide again before the second write
         except _Denied as exc:
@@ -641,9 +680,11 @@ class KijitoMemoryProvider(MemoryProvider):
                     "kind": exc.kind, **({"status": exc.status} if exc.status else {})}
         # This conversation now knows its note: later updates edit it without another startup.
         session.current = {"state": "set", "id": note_id, "section": "", "rest": ""}
+        session.undesignated = None
         return {"result": f"{saved}\nCurrent-state note: [{note_id}] (a new note). The catch-up shows it first in each "
                           "new session.",
-                "id": note_id, "created": True, "designated": True, _WRITTEN: {"id": note_id, "designated": True}}
+                "id": note_id, "created": pending is None, "designated": True,
+                _WRITTEN: {"id": note_id, "designated": True}}
 
     @staticmethod
     def _recheck_before_write(recheck: Optional[Callable[[], Decision]]) -> None:
