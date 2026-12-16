@@ -301,8 +301,10 @@ def test_install_setup_and_agent_turns(tmp_path):
             _turn(home, llm.base_url, "Note where we are.", agent=dm, session_id=session_id,
                   turn_author={"id": OWNER, "name": "Owner", "is_bot": False})
             main = llm.main_requests()
-            writes = [r for r in kijito.requests[before:]
-                      if r.method == "PATCH" or r.path in ("/api/remember", "/api/persona/pointer")]
+            seen = kijito.requests[before:]
+            writes = [r for r in seen if r.method == "PATCH" or r.path in ("/api/remember", "/api/persona/pointer")]
+            # One kijito_startup per conversation: the turn's catch-up; kijito_update reads the note from it.
+            assert len([r for r in seen if r.path == "/mcp"]) == 1, [(r.method, r.path) for r in seen]
             return main, _tool_payloads(main[1])[-1], writes
 
         #     no note yet: a new note, tagged as Kijito's setup text tags it, then designated

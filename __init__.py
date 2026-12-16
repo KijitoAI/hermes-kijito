@@ -215,6 +215,23 @@ class _Job:
         return self._done.is_set()
 
 
+class _SessionMemory:
+    """One conversation's kijito_startup and what it said about the current-state note.
+
+    Kijito's startup records the account's second_session_at whenever it finds a memory of the person's
+    own made before it began (engine server/tools/startup.py, _note_second_session), so a second startup
+    in one session reads as a second session. Each conversation therefore runs it at most once: as its
+    catch-up, or as kijito_update's look-up of the note when that comes first (then no catch-up block
+    is shown from it later). kijito_update reads the note from that one reply, then from its own
+    designation. Never shared across conversations or providers (personas)."""
+
+    def __init__(self) -> None:
+        self.job: Optional[_Job] = None  # the conversation's one kijito_startup: running, or done
+        self.shown = False  # its catch-up block was injected, or never will be (kijito_update ran it)
+        self.current: Optional[dict] = None  # read_current_state of its reply, then this plugin's designation
+        self.update_lock = threading.Lock()  # kijito_update calls one at a time (two could each save a first note)
+
+
 class KijitoMemoryProvider(MemoryProvider):
     """Kijito as Hermes's external memory provider."""
 
@@ -232,7 +249,7 @@ class KijitoMemoryProvider(MemoryProvider):
         self._generation = 0
         self._session_id = ""
         self._catch_up_due = False
-        self._startup_job: Optional[_Job] = None
+        self._session = _SessionMemory()
         self._last_recall: Optional[RecallStatus] = None
         self._logged: set[str] = set()
 
@@ -277,7 +294,7 @@ class KijitoMemoryProvider(MemoryProvider):
             self._session_id = str(session_id or "")
             # A resumed session already ran its first turn (and had its catch-up then).
             self._catch_up_due = bool(self._cfg.startup_on_session_start and not kwargs.get("resumed"))
-            self._startup_job = None
+            self._session = _SessionMemory()
             self._last_recall = None
         if not self._active:
             self._log_once("no-key", "kijito: no API key for this profile; memory is off until `hermes memory setup kijito` runs")
@@ -311,7 +328,7 @@ class KijitoMemoryProvider(MemoryProvider):
                                          and kwargs.get("reason") != "compression")
             if new_conversation:
                 self._catch_up_due = bool(self._cfg.startup_on_session_start)
-                self._startup_job = None
+                self._session = _SessionMemory()
             if new_id:
                 self._session_id = new_id
 
@@ -350,11 +367,24 @@ class KijitoMemoryProvider(MemoryProvider):
         if not decide(READ, ctx, self._cfg).allowed:
             return
         with self._lock:
-            if not self._catch_up_due or self._startup_job is not None:
+            if not self._catch_up_due or self._session.job is not None:  # kijito_update may have run it already
                 return
             self._catch_up_due = False
-            client, persona = self._client, self._persona
-            self._startup_job = _Job(lambda: client.startup(persona, timeout=_STARTUP_TIMEOUT_S), "kijito-catch-up")
+            self._start_session_startup(self._session, _STARTUP_TIMEOUT_S, "kijito-catch-up")
+
+    def _start_session_startup(self, session: _SessionMemory, timeout: float, name: str) -> _Job:
+        """Starts ``session``'s one kijito_startup (call with ``self._lock`` held). Its reply tells the
+        session which memory is the current-state note."""
+        client, persona = self._client, self._persona
+        assert client is not None
+
+        def run() -> str:
+            text = client.startup(persona, timeout=timeout)
+            session.current = read_current_state(text)
+            return text
+
+        session.job = _Job(run, name)
+        return session.job
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         self._last_recall = None
@@ -373,7 +403,8 @@ class KijitoMemoryProvider(MemoryProvider):
         recall_job = _Job(lambda: client.recall(query=clean, persona=persona, limit=top_k, timeout=budget),
                           "kijito-recall") if clean else None
         with self._lock:
-            startup_job = self._startup_job
+            session = self._session
+            startup_job = None if session.shown else session.job
         if recall_job is None and startup_job is None:
             return ""
         if recall_job is not None:
@@ -385,8 +416,7 @@ class KijitoMemoryProvider(MemoryProvider):
         failures: list[str] = []
         if startup_job is not None and startup_job.done:
             with self._lock:
-                if self._startup_job is startup_job:
-                    self._startup_job = None  # injected once; a late catch-up waits for the next turn
+                session.shown = True  # injected once; a late catch-up waits for the next turn
             if startup_job.error is not None:
                 failures.append(f"catch-up: {self._redact(startup_job.error)}")
             elif isinstance(startup_job.value, str):
@@ -522,28 +552,55 @@ class KijitoMemoryProvider(MemoryProvider):
     def _update_state_note(self, p: Dict[str, Any], recheck: Optional[Callable[[], Decision]]) -> Dict[str, Any]:
         """kijito_update: edit the persona's current-state note and nothing else.
 
-        Which memory that is comes from Kijito, read now (the catch-up's ``pointer [N]`` header), never
-        from the model's argument. With a note: PATCH it in place (the designation already names it).
-        With none: save a new note, tagged as Kijito's setup text tags it, and designate that new note.
-        Any id other than the note's is refused before any write; so is every call when the note cannot
-        be looked up (fail closed: never a second note). The policy is checked again before each write."""
-        client, persona = self._client, self._persona
-        assert client is not None
+        Which memory that is comes from Kijito, never from the model's argument: from this conversation's
+        one kijito_startup (its catch-up, or this tool's look-up when that comes first), then from this
+        tool's own designation. With a note: PATCH it in place (the designation already names it). With
+        none: save a new note, tagged as Kijito's setup text tags it, and designate that new note. Any id
+        other than the note's is refused before any write; so is every call when the note cannot be
+        looked up (fail closed: never a second note). The policy is checked again before each write."""
         content = _require_str(p, "content")
         asked = None if p.get("id") in (None, "") else _require_id(p)
+        with self._lock:
+            session = self._session
+        with session.update_lock:  # one update at a time per conversation
+            return self._update_state_note_locked(session, content, asked, recheck)
 
-        try:
-            startup_text = client.startup(persona, timeout=_STARTUP_TOOL_TIMEOUT_S)
-        except KijitoError as exc:
+    def _look_up_note(self, session: _SessionMemory) -> Optional[Dict[str, Any]]:
+        """Waits for the conversation's one kijito_startup, running it now if it has not run (or failed).
+        None when it replied (``session.current`` is then set); otherwise the refusal to return."""
+        with self._lock:
+            job = session.job
+            if job is None or (job.done and job.error is not None):
+                session.shown = True  # this look-up is the conversation's one startup: no catch-up block from it
+                job = self._start_session_startup(session, _STARTUP_TOOL_TIMEOUT_S, "kijito-note-lookup")
+        if not job.wait(_STARTUP_TOOL_TIMEOUT_S + 2.0):
             return _refused_update("pointer_unreadable",
-                                   f"your current-state note could not be looked up in Kijito ({self._redact(str(exc))}), "
-                                   "so nothing was changed.",
-                                   kind=exc.kind, **({"status": exc.status} if exc.status else {}))
-        current = read_current_state(startup_text)
+                                   f"your current-state note could not be looked up in Kijito (no answer within "
+                                   f"{_STARTUP_TOOL_TIMEOUT_S:g} s), so nothing was changed.")
+        exc = job.error
+        if exc is None:
+            return None
+        if not isinstance(exc, KijitoError):
+            raise exc
+        return _refused_update("pointer_unreadable",
+                               f"your current-state note could not be looked up in Kijito ({self._redact(str(exc))}), "
+                               "so nothing was changed.",
+                               kind=exc.kind, **({"status": exc.status} if exc.status else {}))
+
+    def _update_state_note_locked(self, session: _SessionMemory, content: str, asked: Optional[str],
+                                  recheck: Optional[Callable[[], Decision]]) -> Dict[str, Any]:
+        client, persona = self._client, self._persona
+        assert client is not None
+        current = session.current
+        if current is None:
+            refused = self._look_up_note(session)
+            if refused is not None:
+                return refused
+            current = session.current or {"state": "unknown"}
         if current["state"] == "unknown":
             return _refused_update("pointer_unreadable",
-                                   "Kijito's catch-up did not say which memory is your current-state note, so nothing "
-                                   "was changed; try again shortly.")
+                                   "this conversation's Kijito catch-up did not say which memory is your current-state "
+                                   "note, so nothing was changed.")
         if asked is not None and (current["state"] != "set" or int(asked) != int(current["id"])):
             if current["state"] == "set":
                 return _refused_update("not_current_state_note",
@@ -552,7 +609,7 @@ class KijitoMemoryProvider(MemoryProvider):
             return _refused_update("not_current_state_note",
                                    "this tool edits only your current-state note, and none is set yet (leave out the id "
                                    "to start one); to fix another memory use kijito_correct.")
-        self._recheck_before_write(recheck)  # the lookup was network I/O: decide again before the first write
+        self._recheck_before_write(recheck)  # the look-up may have waited on Kijito: decide again before the first write
 
         if current["state"] == "set":
             note_id = current["id"]
@@ -582,6 +639,8 @@ class KijitoMemoryProvider(MemoryProvider):
                     _WRITTEN: {"id": note_id, "designated": False},
                     "error": f"kijito_update saved note [{note_id}], but it was not made the current-state note. {message}",
                     "kind": exc.kind, **({"status": exc.status} if exc.status else {})}
+        # This conversation now knows its note: later updates edit it without another startup.
+        session.current = {"state": "set", "id": note_id, "section": "", "rest": ""}
         return {"result": f"{saved}\nCurrent-state note: [{note_id}] (a new note). The catch-up shows it first in each "
                           "new session.",
                 "id": note_id, "created": True, "designated": True, _WRITTEN: {"id": note_id, "designated": True}}
@@ -682,7 +741,7 @@ class KijitoMemoryProvider(MemoryProvider):
 
     def shutdown(self) -> None:
         with self._lock:
-            self._startup_job = None
+            self._session = _SessionMemory()
 
     # ---- helpers --------------------------------------------------------------------------
 
