@@ -18,6 +18,10 @@ from ._client import DEFAULT_BASE_URL, normalize_base_url
 PROVIDER_NAME = "kijito"
 KEY_ENV_VAR = "KIJITO_API_KEY"
 FALLBACK_PERSONA = "hermes"
+# The tag Kijito's own setup text puts on its setup records and on a current-state note (engine
+# config.SETUP_RECORD_TAG): a record the agent keeps about itself, which recall ranks below the person's
+# own memories and the onboarding steps never count as the person's first memory.
+SETUP_RECORD_TAG = "kijito-setup"
 CONFIG_DIR = "kijito"
 CONFIG_FILE = "config.json"
 

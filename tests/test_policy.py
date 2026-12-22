@@ -6,9 +6,9 @@ from __future__ import annotations
 import json
 
 import pytest
-from fake_kijito import Reply
+from fake_kijito import Reply, mcp_text_reply
 from helpers import (API_SERVER, CLI, CRON, DISCORD_CHANNEL, NO_CONTEXT, OWNER_TG, TG_DM_OWNER, TG_DM_STRANGER, TG_GROUP,
-                     TUI, recall_items)
+                     TUI, recall_items, startup_text)
 
 OWNERS = [f"telegram:{OWNER_TG}"]
 
@@ -108,7 +108,8 @@ def test_group_chat_denies_every_tool_without_touching_the_network(make_provider
     p.on_turn_start(1, "hi", author_id=OWNER_TG, author_is_bot=False)
     for tool, args in [("kijito_recall", {"query": "x"}), ("kijito_get", {"id": "1"}), ("kijito_startup", {}),
                        ("kijito_remember", {"content": "x"}), ("kijito_correct", {"id": "1", "content": "y"}),
-                       ("kijito_fade", {"id": "1"})]:
+                       ("kijito_fade", {"id": "1"}), ("kijito_update", {"id": "1", "content": "Now: x."}),
+                       ("kijito_update", {"content": "Now: x."})]:
         out = _call(p, tool, args, caller_gsk=TG_GROUP["gateway_session_key"])
         assert out["ok"] is False and out["denied"] is True, tool
     assert fake.requests == []
@@ -168,6 +169,8 @@ def test_tool_arguments_cannot_spoof_identity(make_provider, fake, spoof):
     assert out["denied"] is True
     out = _call(p, "kijito_remember", {"content": "x", **spoof}, caller_gsk=TG_GROUP["gateway_session_key"])
     assert out["denied"] is True
+    out = _call(p, "kijito_update", {"content": "x", "id": "1", **spoof}, caller_gsk=TG_GROUP["gateway_session_key"])
+    assert out["denied"] is True
     assert fake.requests == []
 
 
@@ -226,6 +229,99 @@ def test_background_runs_never_write(make_provider, fake):
     p = make_provider(CRON, allow_unknown_audience=True)
     out = _call(p, "kijito_remember", {"content": "x"})
     assert out["denied"] is True and out["reason"] == "background_run"
+    out = _call(p, "kijito_update", {"content": "x", "id": "1"})
+    assert out["denied"] is True and out["reason"] == "background_run"
+    assert fake.requests == []
+
+
+# ---- kijito_update carries the same guard as kijito_remember (M683) ------------------------------
+
+@pytest.mark.parametrize("init,author,config", [
+    (TG_GROUP, OWNER_TG, {"owner_ids": OWNERS}),
+    (TG_GROUP, OWNER_TG, {"owner_ids": OWNERS, "recall_in_shared_conversations": True}),
+    (TG_GROUP, OWNER_TG, {"owner_ids": OWNERS, "recall_in_shared_conversations": True, "allow_unknown_audience": True}),
+    (TG_DM_STRANGER, "999888777", {"owner_ids": OWNERS, "recall_in_shared_conversations": True}),
+    (TG_DM_OWNER, OWNER_TG, {}),
+    (TG_DM_OWNER, "555", {"owner_ids": OWNERS}),
+    (NO_CONTEXT, None, {}),
+    (API_SERVER, None, {}),
+])
+def test_update_is_refused_exactly_as_remember_is(make_provider, fake, init, author, config):
+    """A write from a shared conversation (or any caller remember refuses) is refused the same way."""
+    _routes(fake)
+    # No session catch-up: with shared reads on, its background fetch would race the no-request assertion.
+    p = make_provider(init, startup_on_session_start=False, **config)
+    if author is not None:
+        p.on_turn_start(1, "hi", author_id=author, author_is_bot=False)
+    gsk = init.get("gateway_session_key")
+    scope = {"caller_gsk": gsk} if gsk else {}
+    remember = _call(p, "kijito_remember", {"content": "x"}, **scope)
+    update = _call(p, "kijito_update", {"content": "x", "id": "5"}, **scope)
+    assert remember["denied"] is True
+    assert {k: v for k, v in update.items() if k != "error"} == {k: v for k, v in remember.items() if k != "error"}
+    assert update["error"].replace("kijito_update", "TOOL") == remember["error"].replace("kijito_remember", "TOOL")
+    assert fake.requests == []
+
+
+def _owner_dm(make_provider):
+    p = make_provider(TG_DM_OWNER, owner_ids=OWNERS, startup_on_session_start=False)
+    p.on_turn_start(1, "hi", author_id=OWNER_TG, author_is_bot=False)
+    return p
+
+
+def _another_turn(p):
+    p.on_turn_start(2, "x", author_id="555", author_is_bot=False)  # another person's turn starts
+
+
+def test_update_writes_nothing_when_the_turn_changes_while_the_note_is_looked_up(make_provider, fake):
+    p = _owner_dm(make_provider)
+
+    def lookup(seen):
+        _another_turn(p)
+        return mcp_text_reply(startup_text("testbot", pointer=(5, "Now: x.")))
+
+    fake.on("POST", "/mcp", lookup)
+    fake.on("PATCH", "/api/memory/5", Reply(200, {"result": "Updated [5]"}))
+    out = _call(p, "kijito_update", {"content": "Now: new."}, caller_gsk=TG_DM_OWNER["gateway_session_key"])
+    assert out["denied"] is True and out["reason"] == "stale_audience"
+    assert out["error"].startswith("kijito_update was not run. ")
+    assert [(r.method, r.path) for r in fake.requests] == [("POST", "/mcp")]
+
+
+def test_update_stops_before_designating_when_the_turn_changes_after_the_save(make_provider, fake):
+    """Two writes: the policy is checked again between them, so a new author mid-call gets no designation,
+    and the reply says the note was saved (its id only), not that nothing ran (NIT-3)."""
+    p = _owner_dm(make_provider)
+    fake.on("POST", "/mcp", mcp_text_reply(startup_text("testbot")))
+
+    def remember_route(seen):
+        _another_turn(p)
+        return Reply(200, {"result": "Remembered [900] (secret reply text)"})
+
+    fake.on("POST", "/api/remember", remember_route)
+    fake.on("POST", "/api/persona/pointer", Reply(200, {"result": "ok"}))
+    out = _call(p, "kijito_update", {"content": "Now: x."}, caller_gsk=TG_DM_OWNER["gateway_session_key"])
+    assert [(r.method, r.path) for r in fake.requests] == [("POST", "/mcp"), ("POST", "/api/remember")]
+    assert out == {"ok": False, "denied": True, "reason": "stale_audience", "updated": True, "designated": False,
+                   "id": "900", "error": "kijito_update saved the note as [900] but did not make it the current-state "
+                                         "note; this conversation can no longer change memory."}
+
+
+def test_update_says_the_note_was_saved_when_the_turn_changes_during_the_edit(make_provider, fake):
+    p = _owner_dm(make_provider)
+    fake.on("POST", "/mcp", mcp_text_reply(startup_text("testbot", pointer=(5, "Now: x."))))
+
+    def patch_route(seen):
+        _another_turn(p)
+        return Reply(200, {"result": "Updated [5] (secret reply text)"})
+
+    fake.on("PATCH", "/api/memory/5", patch_route)
+    out = _call(p, "kijito_update", {"content": "Now: x."}, caller_gsk=TG_DM_OWNER["gateway_session_key"])
+    assert [(r.method, r.path) for r in fake.requests] == [("POST", "/mcp"), ("PATCH", "/api/memory/5")]
+    assert out == {"ok": False, "denied": True, "reason": "stale_audience", "updated": True, "designated": True,
+                   "id": "5", "error": "kijito_update saved current-state note [5]; this conversation can no longer "
+                                       "change memory."}
+    assert "secret reply text" not in json.dumps(out)
 
 
 # ---- auto-capture follows the same rules ------------------------------------------------------

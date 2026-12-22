@@ -120,9 +120,97 @@ def build_recall_block(items: list[dict], *, top_k: int, budget: int, persona: s
     return f"{open_tag}\n{header}\n" + "\n".join(lines) + f"\n{close_tag}", len(lines)
 
 
+# ---- the current-state note in a kijito_startup reply ----------------------------------------------
+#
+# Kijito's catch-up puts the persona's designated current-state note in its own section,
+# ``## Your current state (pointer [N])``, after a ~2.7k-character usage guide and the identity section
+# (and, for an unclaimed agent account, a notice above both). Memory text inside the reply is fenced by
+# the server (⟦UNTRUSTED … ⟧ … ⟦/UNTRUSTED … ⟧), so a header that only appears inside a fence was
+# written by someone, not by the server, and is ignored.
+
+_FENCED_SPAN = re.compile(r"⟦UNTRUSTED\b[^⟧\n]*⟧[\s\S]*?⟦/UNTRUSTED\b[^⟧\n]*⟧")
+_FENCE_OPEN = re.compile(r"⟦UNTRUSTED\b")
+_POINTER_HEADER = re.compile(r"^## Your current state \(pointer \[([0-9]{1,19})\]\)[ \t]*$", re.MULTILINE)
+# The server's line for a persona with no current-state note (in "## Your Session").
+_NO_POINTER_LINE = re.compile(r"^No current-state pointer is designated for ", re.MULTILINE)
+_NEXT_SECTION = re.compile(r"^## ", re.MULTILINE)
+# Engine prose in the pointer section that says nothing about the note itself: the fence convention
+# (this block carries its own untrusted label) and how the pointer was designated.
+_SECTION_PROSE = (re.compile(r"^Blocks fenced with UNTRUSTED-DATA "),
+                  re.compile(r"^_The memory you designated as your current-state pointer"))
+# The engine's pointer renders for a note that cannot be edited (server/tools/startup.py
+# _render_pointer_section, core/pointers.py startup_mismatch_notice): gone from the account, another
+# persona's, or retired as believed-false with no live correction of this persona's.
+_NOT_EDITABLE = (
+    (re.compile(r"^The designated memory \[[0-9]{1,19}\] is no longer in this account", re.MULTILINE), "missing"),
+    (re.compile(r"^The memory designated as your current-state pointer \(\[[0-9]{1,19}\]\) does not belong to "
+                r"this persona", re.MULTILINE), "not_yours"),
+    (re.compile(r"^⚠ RETIRED \(believed-false", re.MULTILINE), "retired"),
+)
+# The guide's "start each session with kijito_startup" line: the provider has just run it, and a second
+# call in the conversation would count as a second session in Kijito.
+_START_EACH_SESSION_LINE = re.compile(r"^\*\*Start each session:\*\* call `kijito_startup`")
+
+
+def _mask_fenced(text: str) -> str:
+    """The reply with every fenced span blanked (newlines kept), so offsets and lines still line up."""
+    masked = _FENCED_SPAN.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+    found = _FENCE_OPEN.search(masked)  # a fence with no close marker runs to the end
+    if found:
+        masked = masked[: found.start()] + re.sub(r"[^\n]", " ", masked[found.start():])
+    return masked
+
+
+def _compact_section(section: str, masked: str) -> str:
+    """The pointer section without the engine's general prose (outside fences only), blank runs collapsed."""
+    masked_lines = masked.split("\n")
+    kept = [line for i, line in enumerate(section.split("\n"))
+            if not any(p.match((masked_lines[i] if i < len(masked_lines) else "").strip()) for p in _SECTION_PROSE)]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
+
+def read_current_state(text: Optional[str]) -> dict:
+    """The persona's current-state note in a kijito_startup reply. Never invents an id.
+
+    ``{"state": "set", "id", "section", "rest"}`` when the reply carries it (plus ``"not_editable"``:
+    "missing" | "not_yours" | "retired" when the engine shows no live note of this persona's there);
+    ``{"state": "none"}`` when the reply says the persona has none; ``{"state": "unknown"}`` when it says
+    neither (memory content withheld, an older server, a partial reply)."""
+    text = text or ""
+    masked = _mask_fenced(text)
+    head = _POINTER_HEADER.search(masked)
+    if head:
+        start, body_start = head.start(), head.end()
+        nxt = _NEXT_SECTION.search(masked, body_start)
+        end = nxt.start() if nxt else len(text)
+        rest = (text[:start].rstrip() + "\n\n" + text[end:].lstrip()).strip()
+        current = {"state": "set", "id": head.group(1),
+                   "section": _compact_section(text[start:end], masked[start:end]), "rest": rest}
+        why = next((reason for pattern, reason in _NOT_EDITABLE if pattern.search(masked[start:end])), None)
+        if why:
+            current["not_editable"] = why
+        return current
+    return {"state": "none"} if _NO_POINTER_LINE.search(masked) else {"state": "unknown"}
+
+
+def _drop_server_lines(text: str, patterns) -> str:
+    """The text without the server's own lines (outside fences) that match one of ``patterns``."""
+    masked = _mask_fenced(text).split("\n")
+    return "\n".join(line for i, line in enumerate(text.split("\n"))
+                     if not any(p.match((masked[i] if i < len(masked) else "").strip()) for p in patterns))
+
+
+def _clip_block(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return "" if limit < 2 else text[: limit - 1].rstrip() + "…"
+
+
 def build_startup_block(text: str, budget: int) -> str:
-    """Bounded session catch-up block from kijito_startup text, quoted line by line."""
-    trimmed = (text or "").strip()
+    """Bounded session catch-up block from kijito_startup text, quoted line by line. When the reply
+    carries the persona's current-state note, the block opens with ``Current-state note: [N]`` and that
+    section (trimmed to fit), and the rest of the reply fills what budget remains."""
+    trimmed = _drop_server_lines(text or "", (_START_EACH_SESSION_LINE,)).strip()
     if not trimmed:
         return ""
     open_tag, close_tag = "<kijito-catch-up>", "</kijito-catch-up>"
@@ -130,10 +218,26 @@ def build_startup_block(text: str, budget: int) -> str:
     room = budget - len(open_tag) - len(close_tag) - len(header) - 3
     if room < 80:
         return ""
-    body = quote_lines(trimmed)
-    if len(body) > room:
-        body = body[: room - 1].rstrip() + "…"
-    return f"{open_tag}\n{header}\n{body}\n{close_tag}"
+    parts: list[str] = []
+    left = room
+
+    def add(part: str) -> None:
+        nonlocal left
+        joiner = 1 if parts else 0  # each part after the first also costs the newline that joins it
+        clipped = _clip_block(part, left - joiner)
+        if clipped:
+            left -= len(clipped) + joiner
+            parts.append(clipped)
+
+    current = read_current_state(trimmed)
+    if current["state"] == "set":
+        add(f"Current-state note: [{current['id']}]")
+        add(quote_lines(current["section"]))
+        if current["rest"]:
+            add(quote_lines(current["rest"]))
+    else:
+        add(quote_lines(trimmed))
+    return f"{open_tag}\n{header}\n" + "\n".join(parts) + f"\n{close_tag}"
 
 
 def format_recall_for_tool(items: list[dict]) -> str:

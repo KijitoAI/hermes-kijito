@@ -19,7 +19,7 @@ from typing import Any, Optional
 
 from ._redact import Redactor
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 DEFAULT_BASE_URL = "https://api.kijito.ai"
 BASE_URL_RULE = "The Kijito URL must use https:// (plain http:// is allowed only for localhost)."
 USER_AGENT = f"Mozilla/5.0 (compatible; hermes-kijito/{VERSION})"
@@ -135,6 +135,18 @@ class KijitoClient:
     def fade(self, memory_id: str, persona: str, *, timeout: Optional[float] = None) -> str:
         _require_id(memory_id)
         return result_text(self._request("POST", f"/api/memory/{memory_id}/fade", {"persona": persona}, timeout=timeout))
+
+    def update(self, memory_id: str, *, content: str, persona: str, timeout: Optional[float] = None) -> str:
+        """Edits a memory's text in place (REST PATCH /api/memory/{id}); Kijito checks it is the persona's own."""
+        _require_id(memory_id)
+        body = {"content": content, "persona": persona}
+        return result_text(self._request("PATCH", f"/api/memory/{memory_id}", body, timeout=timeout))
+
+    def set_pointer(self, memory_id: str, persona: str, *, timeout: Optional[float] = None) -> str:
+        """Makes a memory the persona's current-state note, which kijito_startup shows first."""
+        _require_id(memory_id)
+        body = {"action": "set_pointer", "persona": persona, "memory_id": int(memory_id)}
+        return result_text(self._request("POST", "/api/persona/pointer", body, timeout=timeout))
 
     def startup(self, persona: str, *, timeout: Optional[float] = None) -> str:
         """kijito_startup over MCP (stateless Streamable HTTP: one JSON-RPC POST)."""
