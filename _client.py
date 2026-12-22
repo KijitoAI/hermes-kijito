@@ -19,7 +19,7 @@ from typing import Any, Optional
 
 from ._redact import Redactor
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 DEFAULT_BASE_URL = "https://api.kijito.ai"
 BASE_URL_RULE = "The Kijito URL must use https:// (plain http:// is allowed only for localhost)."
 USER_AGENT = f"Mozilla/5.0 (compatible; hermes-kijito/{VERSION})"
